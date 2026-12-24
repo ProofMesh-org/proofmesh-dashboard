@@ -425,7 +425,7 @@
     var L = d.live || {};
     var rt = L.runtime || {}, oc = L.outcomes || {}, on = L.online || {};
     var ver = L.verifiers || {}, tk = L.tasks || {};
-    var alerts = L.alerts || [];
+    var alerts = Array.isArray(L.alerts) ? L.alerts : [];
 
     // header
     $("updated").textContent = d.ok
@@ -487,9 +487,9 @@
       card("在线 workers", n(ver.online_workers), "登记总数 "+n(ver.total_workers), {ico:"W", accent:true}) +
       card("槽位占用", n(ver.busy_slots)+" / "+n(ver.total_slots), "空闲 "+n(Math.max(0, (ver.total_slots||0)-(ver.busy_slots||0))), {ico:"S"}) +
       card("排队", n((ver.queued||{}).count != null ? (ver.queued||{}).count : ver.queued), "max wait "+n((ver.queue_wait_ms||{}).max), {ico:"Q"}) +
-      card("capacity alerts", n((ver.capacity_alerts||[]).length), (ver.capacity_alerts||[]).slice(0,3).join("、") || "无", {ico:"!"});
+      card("capacity alerts", n((ver.capacity_alerts||[]).length), esc((ver.capacity_alerts||[]).slice(0,3).map(String).join("、") || "无"), {ico:"!"});
 
-    var lanes = ver.capacity || [];
+    var lanes = Array.isArray(ver.capacity) ? ver.capacity : [];
     $("lanes-body").innerHTML = lanes.length ? lanes.map(function(x){
       var ok = x.reported;
       return '<tr><td><b>'+esc(x.lane)+'</b></td><td class="num">'+n(x.workers)+'</td><td class="num">'+n(x.free_slots)+
@@ -540,13 +540,13 @@
       '<span class="k">verified_lines</span><span class="v">'+n(oc.verified_lines)+'</span>';
 
     // ===== activity
-    var rv = (L.recent && L.recent.verifications) || [];
+    var rv = Array.isArray(L.recent && L.recent.verifications) ? L.recent.verifications : [];
     $("recent-ver").innerHTML = tableRows(rv.map(function(x){
       return '<tr><td class="mono">'+esc(x.run_id)+'</td><td>'+esc(x.tier)+'</td><td>'+(x.ok?'<span class="tag ok">通过</span>':'<span class="tag bad">未通过</span>')+
         '</td><td class="num">'+n(x.duration_ms)+'</td><td>'+esc(shortId(x.task_id, 30))+'</td><td class="muted">'+esc(shortId(x.node_id, 32))+'</td></tr>';
     }), 6);
 
-    var rcmp = (L.recent && L.recent.completions) || [];
+    var rcmp = Array.isArray(L.recent && L.recent.completions) ? L.recent.completions : [];
     $("recent-comp").innerHTML = tableRows(rcmp.map(function(x){
       return '<tr><td>'+badge(x.outcome, x.outcome==="VERIFIED"?"ok":"warn")+'</td><td>'+esc(shortId(x.task_id,30))+
         '</td><td class="muted">'+esc(shortId(x.node_id,30))+'</td><td>'+esc(x.model_id||"—")+'</td><td>'+esc(x.harness||"—")+'</td><td class="num">'+n(x.reported_total_tokens)+'</td></tr>';
@@ -578,11 +578,12 @@
       box.innerHTML = '<div class="banner error">管理员视图不可用：'+(errs0||"未知错误")+'</div>';
       return;
     }
-    var cfg = ad.config || {}, w = ad.workers || [];
+    var cfg = ad.config || {};
+    var w = Array.isArray(ad.workers) ? ad.workers : [];
     var maint = ad.maintenance || {};
-    var pool = ad.pool || {};
-    var poolWorkers = pool.workers || [];
-    var dep = ad.deployment || [];
+    var pool = (ad.pool && typeof ad.pool === "object") ? ad.pool : {};
+    var poolWorkers = Array.isArray(pool.workers) ? pool.workers : [];
+    var dep = Array.isArray(ad.deployment) ? ad.deployment : [];
     var healthEvents = ad.health_events || [];
     var html = '';
 
@@ -593,8 +594,8 @@
       card("gateway", ad.gateway ? "有" : "空", "latest_gateway_report", {ico:"G"}) +
       card("github", ad.github ? "有" : "空", "overview.github", {ico:"H"}) +
       card("overview workers", n(w.length), "admin overview.live.workers", {ico:"W"}) +
-      card("验证池 workers", n(poolWorkers.length)+" / "+(pool.total_workers != null ? pool.total_workers : "—"),
-           "GET /api/verifiers · online " + n(pool.online_workers != null ? pool.online_workers : "—"), {ico:"V", accent:true}) +
+      card("验证池 workers", n(poolWorkers.length)+" / "+n(pool.total_workers),
+           "GET /api/verifiers · online " + n(pool.online_workers), {ico:"V", accent:true}) +
       card("健康事件", n(Array.isArray(healthEvents) ? healthEvents.length : "—"), "admin/verifiers/health-events", {ico:"!"}) +
     '</div>';
 

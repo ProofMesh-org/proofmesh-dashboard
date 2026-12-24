@@ -2,9 +2,9 @@
 # @author 署名：406464 — 大肥鱼 @ DeepSeek Harness
 """ProofMesh 独立管理面板（只读、单文件 Python 标准库、崩了不影响 Host）。
 
-- 只做 GET：只读 ProofMesh 公开接口（/api/cluster/live?public=1、/api/runtime）。
-- 可选的只读管理员视图：在给了管理员令牌时，额外 GET /api/admin/overview 与
-  /api/goldbach/sync-health（只读，绝不调用写接口）。
+- 只做 GET：公开接口（/api/runtime、/api/cluster/live?public=1）。
+- 可选管理员只读视图：有令牌时再 GET /api/admin/overview、/api/verifiers、
+  /api/goldbach/sync-health 等（见 build_summary；只读，绝不调用写接口）。
 - 出站请求走本机 curl（Windows 上 Python urllib 的 TLS 握手会超时）。
 - 令牌只从环境变量 / 文件读，不进命令行 argv、不落盘、不回显。
 - 本进程独立监听 127.0.0.1:<port>，失败只影响自己；不写生产库/文件。
@@ -24,11 +24,12 @@ import sys
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 DEFAULT_BASE = "https://proofmesh.goldbach.tech"
-VERSION = "0.1.0"
+VERSION = "1.2.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -39,7 +40,8 @@ def curl_get(url: str, token: str | None = None, timeout: int = 15):
     cmd = ["curl", "-sS", "--compressed", "-m", str(timeout), "-w", "\n%{http_code}", url]
     stdin_data = None
     if token:
-        safe = token.replace("\r", "").replace("\n", "")
+        safe = (token.replace("\\", "\\\\").replace('"', '\\"')
+                .replace("\r", "").replace("\n", ""))
         # curl --config - 从 stdin 读配置；避免令牌进 argv/进程列表
         cmd += ["--config", "-"]
         stdin_data = ('header = "Authorization: Bearer %s"\n' % safe).encode("utf-8")
@@ -62,8 +64,14 @@ def curl_get(url: str, token: str | None = None, timeout: int = 15):
     return code, text
 
 
-def get_json(url: str, token: str | None = None):
-    code, text = curl_get(url, token)
+def as_list(v, limit: int | None = None) -> list:
+    if not isinstance(v, list):
+        return []
+    return v[:limit] if limit else v
+
+
+def get_json(url: str, token: str | None = None, timeout: int = 15):
+    code, text = curl_get(url, token, timeout)
     if code != 200:
         return code, None, (text[:300] if text else "")
     try:
@@ -75,6 +83,17 @@ def get_json(url: str, token: str | None = None):
 # --------------------------------------------------------------------------- #
 # 数据整形
 # --------------------------------------------------------------------------- #
+def _shrink(value, limit: int = 200_000):
+    """限制单个 JSON 载荷体积，避免超大响应把页面/内存拖垮。"""
+    try:
+        s = json.dumps(value, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return {"_truncated": True, "reason": "not json serializable"}
+    if len(s) <= limit:
+        return value
+    return {"_truncated": True, "original_chars": len(s), "preview": s[:limit]}
+
+
 def build_summary(base: str, token: str | None) -> dict:
     base = base.rstrip("/")
     snap: dict = {
@@ -85,8 +104,13 @@ def build_summary(base: str, token: str | None) -> dict:
         "errors": {},
     }
 
-    # --- runtime（公开） ---
-    code, rt, err = get_json(base + "/api/runtime")
+    # --- 公开接口并行取（runtime + 集群快照） ---
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_rt = ex.submit(get_json, base + "/api/runtime")
+        f_live = ex.submit(get_json, base + "/api/cluster/live?public=1")
+        code, rt, err = f_rt.result()
+        code_l, live, err_l = f_live.result()
+
     if code == 200 and isinstance(rt, dict):
         snap["runtime"] = {
             k: rt.get(k)
@@ -97,9 +121,8 @@ def build_summary(base: str, token: str | None) -> dict:
         snap["errors"]["runtime"] = f"HTTP {code}: {err}"
 
     # --- 公开集群快照 ---
-    code, live, err = get_json(base + "/api/cluster/live?public=1")
-    if code != 200 or not isinstance(live, dict):
-        snap["errors"]["live"] = f"HTTP {code}: {err}"
+    if code_l != 200 or not isinstance(live, dict):
+        snap["errors"]["live"] = f"HTTP {code_l}: {err_l}"
         snap["ok"] = False
         return snap
 
@@ -107,7 +130,7 @@ def build_summary(base: str, token: str | None) -> dict:
     online = live.get("online") or {}
     ver = online.get("verifiers") or {}
     outcomes = live.get("outcomes") or {}
-    tasks = live.get("tasks_summary") or []
+    tasks = as_list(live.get("tasks_summary"))
 
     # 任务分布（由 public tasks_summary 聚合，不含明细）
     status_counts: Counter = Counter()
@@ -172,7 +195,7 @@ def build_summary(base: str, token: str | None) -> dict:
             "window_seconds": online.get("window_seconds"),
         },
         "outcomes": outcomes,
-        "alerts": live.get("alerts") or [],
+        "alerts": as_list(live.get("alerts")),
         "verifiers": {
             "mode": ver.get("verifier_mode"),
             "backend": ver.get("backend"),
@@ -181,7 +204,7 @@ def build_summary(base: str, token: str | None) -> dict:
             "busy_slots": ver.get("busy_slots"),
             "total_slots": ver.get("total_slots"),
             "queued": ver.get("queued"),
-            "capacity_alerts": ver.get("capacity_alerts") or [],
+            "capacity_alerts": as_list(ver.get("capacity_alerts")),
             "capacity": lanes,
             "jobs": ver.get("jobs") or {},
             "queue_metrics": ver.get("queue_metrics") or {},
@@ -198,8 +221,8 @@ def build_summary(base: str, token: str | None) -> dict:
             "prefix_top": prefix_counts.most_common(10),
         },
         "recent": {
-            "verifications": (recent.get("recent_verifications") or [])[:12],
-            "completions": (recent.get("recent_completions") or [])[:12],
+            "verifications": as_list(recent.get("recent_verifications"), 12),
+            "completions": as_list(recent.get("recent_completions"), 12),
             "notes_count": recent.get("recent_notes_count"),
         },
         "leaderboard_sizes": lb_lens,
@@ -212,8 +235,8 @@ def build_summary(base: str, token: str | None) -> dict:
     if token:
         code, ov, err = get_json(base + "/api/admin/overview", token)
         if code == 200 and isinstance(ov, dict):
-            live_a = ov.get("live") or {}
-            workers_raw = live_a.get("workers") or []
+            live_a = ov.get("live") if isinstance(ov.get("live"), dict) else {}
+            workers_raw = as_list(live_a.get("workers"))
             worker_keys = (
                 "worker_id", "member_id", "status", "worker_version", "backend",
                 "trusted", "trusted_dispatch", "participant_shared_drafts",
@@ -228,17 +251,19 @@ def build_summary(base: str, token: str | None) -> dict:
             for w in workers_raw:
                 if isinstance(w, dict):
                     slim_workers.append({k: w.get(k) for k in worker_keys if k in w})
-            cfg = ov.get("config") or {}
+            cfg = ov.get("config") if isinstance(ov.get("config"), dict) else {}
+            dep_raw = cfg.get("deployment")
+            dep = dep_raw if isinstance(dep_raw, list) else []
             admin = {
                 "available": True,
                 "config": {
                     "reload_supported": cfg.get("reload_supported"),
                     "reload_status": cfg.get("reload_status"),
                     "controls": cfg.get("controls"),
-                    "deployment_rows": len(cfg.get("deployment") or []),
+                    "deployment_rows": len(dep),
                     "metacognition": cfg.get("metacognition"),
                 },
-                "deployment": cfg.get("deployment") or [],
+                "deployment": dep,
                 "live": {
                     "runtime": live_a.get("runtime"),
                     "outcomes": live_a.get("outcomes"),
@@ -265,19 +290,22 @@ def build_summary(base: str, token: str | None) -> dict:
             ("reflux_congestion", "/api/goldbach/reflux-congestion"),
             ("admin_settings", "/api/admin/settings"),
         )
+        results = {}
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(get_json, base + path, token, 10): (name, path) for name, path in extra}
+            for fut in as_completed(futs):
+                name, _path = futs[fut]
+                try:
+                    results[name] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    results[name] = (0, None, repr(exc))
         for name, path in extra:
-            code, val, err = get_json(base + path, token)
+            code, val, err = results.get(name, (0, None, "no result"))
             if code == 200 and val is not None:
-                if name == "goldbach_catalogue":
-                    if isinstance(val, list):
-                        admin["goldbach_catalogue_total"] = len(val)
-                        admin[name] = val[:60]
-                    elif isinstance(val, dict):
-                        admin[name] = val
-                    else:
-                        admin[name] = val
-                else:
-                    admin[name] = val
+                if name == "goldbach_catalogue" and isinstance(val, list):
+                    admin["goldbach_catalogue_total"] = len(val)
+                    val = val[:60]
+                admin[name] = _shrink(val)
             else:
                 admin["errors"][name] = f"HTTP {code}: {err}"
 
@@ -436,7 +464,12 @@ def main(argv=None):
 
     Store_ = Store(args.base, token, args.interval)
     Handler.store = Store_
-    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+
+    class PanelHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    httpd = PanelHTTPServer((args.host, args.port), Handler)
     print("ProofMesh admin panel: http://%s:%d/  (token=%s)" % (
         args.host, args.port, "ON(只读)" if token else "off(仅公开快照)"), flush=True)
     try:
