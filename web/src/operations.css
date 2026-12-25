@@ -1,0 +1,216 @@
+:is(.ops-fleet, .ops-tools, .ops-audit) h2,
+.ops-stats dt {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+}
+:is(.ops-fleet, .ops-tools, .ops-audit) h2 svg,
+.ops-stats svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.ops-note {
+  margin: 14px 0 0;
+  line-height: 1.7;
+}
+.ops-audit .ops-note {
+  margin: -6px 0 16px;
+}
+
+.ops-fleet .ops-stats {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  row-gap: 20px;
+}
+.ops-stats > div {
+  padding-inline: clamp(12px, 2vw, 28px);
+  border-inline-start: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.ops-stats > div:first-child {
+  border: 0;
+  padding-inline-start: 0;
+}
+.ops-stats > div:last-child {
+  padding-inline-end: 0;
+}
+.ops-stats dt {
+  font-size: 13px;
+  color: var(--muted);
+}
+.ops-stats dd {
+  margin: 9px 0 0;
+  font-weight: 650;
+  font-size: clamp(22px, 2vw, 28px);
+}
+.ops-stats small {
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--muted);
+}
+.ops-stats meter {
+  display: block;
+  width: 100%;
+  height: 8px;
+  margin-top: 5px;
+  border: 0;
+  background: transparent;
+}
+.ops-stats meter::-webkit-meter-bar {
+  background: var(--line);
+  border: 0;
+}
+.ops-stats meter::-webkit-meter-optimum-value {
+  background: var(--accent);
+}
+.ops-stats meter::-moz-meter-bar {
+  background: var(--accent);
+}
+
+:is(.ops-fleet, .ops-tools) :is(.panel, .grid-two) {
+  min-width: 0;
+}
+:is(.ops-fleet, .ops-audit) .data-table {
+  min-width: 0;
+}
+.ops-fleet .data-table :is(td, th):not(:first-child) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ops-fleet .data-table td:first-child {
+  overflow-wrap: anywhere;
+  white-space: normal;
+  min-width: 6em;
+}
+.ops-fleet code,
+.ops-list code {
+  font-size: 12px;
+}
+.ops-fleet code.subtle {
+  white-space: nowrap;
+}
+.ops-failure {
+  color: var(--bad);
+}
+
+.ops-maintenance {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.ops-maintenance p {
+  margin: 8px 0 0;
+  line-height: 1.6;
+}
+.ops-maintenance .btn {
+  flex-shrink: 0;
+}
+.ops-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 13px;
+}
+.ops-list > * {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+.ops-list:not(.ops-services) > * + * {
+  border-top: 1px solid var(--line);
+}
+.ops-list dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.ops-list code {
+  display: block;
+  margin-top: 5px;
+}
+.ops-list .tag {
+  flex-shrink: 0;
+}
+.ops-list .ops-warn {
+  color: #885008;
+  background: #fff2d6;
+}
+.ops-services {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  column-gap: 24px;
+}
+.ops-services > div {
+  border-bottom: 1px solid var(--line);
+}
+.ops-summaries {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(275px, 100%), 1fr));
+  gap: 22px 36px;
+}
+.ops-summaries h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0 0 5px;
+  padding: 8px 10px;
+  background: var(--wash);
+  border-radius: 6px;
+}
+.ops-summaries dt {
+  color: var(--muted);
+}
+.ops-summaries dd {
+  max-width: 65%;
+}
+
+@media (max-width: 940px) {
+  .ops-fleet .ops-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ops-stats > div:nth-child(odd) {
+    padding-inline-start: 0;
+    border: 0;
+  }
+  .ops-stats > div:nth-child(even) {
+    padding-inline-end: 0;
+  }
+}
+@media (max-width: 600px) {
+  .ops-maintenance {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ops-maintenance .btn {
+    justify-content: center;
+  }
+  .ops-stats dt {
+    font-size: 12px;
+    gap: 6px;
+  }
+  .ops-stats small {
+    font-size: 12px;
+  }
+  .ops-fleet .data-table :is(td, th),
+  .ops-audit .data-table :is(td, th) {
+    padding-inline: 5px;
+    font-size: 12px;
+  }
+  .ops-fleet .data-table td:first-child {
+    min-width: 5em;
+  }
+  .ops-audit .data-table time {
+    display: block;
+    max-width: 7em;
+    white-space: normal;
+  }
+  .ops-audit .data-table td:nth-child(2) {
+    white-space: normal;
+    min-width: 4em;
+  }
+}

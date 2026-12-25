@@ -1,0 +1,12 @@
+[project]
+name = "proofmesh-dashboard"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.121,<1",
+  "httpx>=0.28,<0.29",
+  "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["ruff>=0.12,<1"]

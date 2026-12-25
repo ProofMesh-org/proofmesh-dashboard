@@ -1,70 +1,65 @@
-# proofmesh-dashboard
+# ProofMesh 运维控制台
 
-> [!CAUTION]
-> **DEPRECATED & ARCHIVED — DO NOT USE IN PRODUCTION OR LOCAL OPS**
->
-> `ProofMesh-org/proofmesh-dashboard` has been formally **retired and scheduled for archival** (`DEC-18` / `ESC-T08-01` Option A).
->
-> **本仓库已正式弃用并归档。** 请迁移至官方 `proofmesh-web` 管理后台（`/admin`）。`pm_admin_panel.py` 现已替换为 fail-closed 弃用桩程序：不再启动本地 HTTP 服务、不再发起网络请求、不再读取任何令牌，执行后立即向 `stderr` 输出迁移提示并以退出码 `2` 退出。
+面向值班人员的独立管理端。一个进程同时提供 React 应用和 FastAPI 接口。首次运行使用合成数据，可以演练开启和关闭维护。接入 Host 时默认只读。
 
-## Migration Guide — Use `proofmesh-web` Admin UI (`/admin`)
+![演示数据下的运行概览](docs/overview-demo.png)
 
-All live read-only operational views formerly shadowed by this standalone tool are natively supported in **`proofmesh-web`'s `/admin` console**:
+| 页面 | 能回答的问题 |
+| --- | --- |
+| 运行概览 | 自报 Token、累计编译时间、核验结果、队列和可用槽位有什么变化？ |
+| 消费分析 | 哪些模型用量高？能否把 1 小时、6 小时、24 小时或 7 天的采样导出为 CSV？ |
+| 验证池 | 当前有多少工作节点、在忙槽位和排队任务？哪些通道没有上报？ |
+| 运维工具 | 哪些数据源异常？维护开关是否允许操作？Host 是否确认了目标状态？ |
+| 操作记录 | 控制台最近记录了哪些登录和维护操作，哪些结果仍待核对？ |
 
-- Production console: `https://proofmesh.goldbach.tech/admin`
-- Self-hosted deployments: `https://<your-proofmesh-host>/admin`
+这是分批迁移的第一阶段。[迁移矩阵](docs/MIGRATION.md) 逐项说明原有七个页签、指标口径、前置条件和回退步骤。保留 `proofmesh-web` 的 `/admin`，其余管理工作和独立恢复入口仍在那里。[旧版退役说明](https://github.com/ProofMesh-org/proofmesh-dashboard/blob/9f0044b82f3f/README.md) 继续适用于 V1.2。`pm_admin_panel.py` 仍以状态码 2 退出。
 
-### Why `proofmesh-dashboard` Was Retired
+## 本地演示
 
-`proofmesh-web` `/admin` already covers 100% of this repository's live read-only views with full security and automated test coverage:
+从仓库根目录运行。建议 Python 3.13、uv、Node.js 24 和 npm。前端编译产物由 FastAPI 同源提供。
 
-- **Covered live endpoints**:
-  - `/api/admin/overview`
-  - `/api/verifiers`
-  - `/api/admin/settings`
-  - `/api/admin/github`
-  - `/api/admin/goldbach*`
-  - `/api/goldbach/sync-health`
-  - `/api/goldbach/reflux-congestion`
-  - `/api/goldbach/task-breaker`
-- **Security & quality advantages in `proofmesh-web` `/admin`**:
-  - GitHub OAuth & Bearer authentication (eliminating unauthenticated local `/api/status` exposure and DNS-rebinding risk).
-  - Strict Content-Security-Policy (CSP) and reverse-proxy hardening.
-  - Automated contract & Vitest CI coverage (eliminating drift such as polling retired `/api/admin/verifiers/health-events` endpoints).
-
-### What Changed in This Archival Release
-
-1. **`pm_admin_panel.py`** was replaced with a minimal fail-closed deprecation stub:
-   - Prints migration instructions pointing operators to `proofmesh-web` `/admin` on `stderr`.
-   - Exits immediately with status code **`2`**.
-   - Performs **zero HTTP listening**, **zero outbound network/subprocess calls**, and **zero credential/token-file/environment handling** (so existing cron/automation scripts fail loudly and safely without exposing a local proxy or leaking tokens).
-2. **`run.bat`** and **`ui.html`** were removed (preserved in git history for archival reference).
-3. **`test_pm_admin_panel.py`** was updated to verify the fail-closed `exit 2` stub and absence of server/network/credential surface.
-4. **Repository archival**: Repository administrators should archive this repository on GitHub (`gh repo archive ProofMesh-org/proofmesh-dashboard`).
-
-### Verification
-
-```bash
-python3 -m py_compile pm_admin_panel.py test_pm_admin_panel.py
-python3 -m unittest test_pm_admin_panel.py
+```sh
+uv sync --locked --python 3.13
+npm --prefix web ci
+npm --prefix web run build
+uv run --locked uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8740 --no-access-log
 ```
 
-## Repository Files
+在未设置控制台环境变量的终端打开 [http://127.0.0.1:8740](http://127.0.0.1:8740)。演示模式自动建立会话，使用内存数据库和合成历史，不访问 Host。重启即重置。更改前端后重新构建，后端改动需要重启。
 
-| File | Description |
-|---|---|
-| `pm_admin_panel.py` | Fail-closed deprecation stub (writes migration notice to `stderr`, exits `2`) |
-| `test_pm_admin_panel.py` | Unit tests verifying fail-closed `exit 2` behavior and zero server/credential surface |
-| `README.md` | Deprecation/archival notice and migration guide to `proofmesh-web` `/admin` |
-| `.gitignore` | Ignores local `.token`, `__pycache__/`, `*.pyc` |
-| `docs/preview-admin-view-mock.png` | Historical V1.2 mock rendering preview (archived reference) |
+## 接入流程
 
-> Removed upon retirement (available in git history): `run.bat`, `ui.html`.
+1. 先用授权的测试 Host 对账。将下表参数注入服务进程，仅向受信内网开放，通过 HTTPS 反向代理到回环地址。保留浏览器的 Host 和 Origin 以及 JSON 请求的 Content-Length。不要把凭据写入前端、构建变量、命令历史或仓库。
+2. 用浏览器访问配置的控制台地址，输入独立控制台密码。比对同一时刻 Host 的计数、降级状态和维护标记。等待积累两个相邻有效采样后再检查增量。
+3. 仅在确认备用恢复入口可用后，按迁移矩阵演练维护开关。真实写入会影响整个 Host。需要回退时，确认 Host 状态后将写入开关关闭并重启控制台。
 
----
+| 变量 | 约定 |
+| --- | --- |
+| `PM_MODE` | 默认 `demo`，设为 `live` 才连接 Host |
+| `PM_CONSOLE_ORIGIN` | 默认 `http://127.0.0.1:8740`，设置为浏览器实际使用的源，含非默认端口，无子路径。只有回环可使用 HTTP |
+| `PM_HOST_URL` | live 必填，固定的 Host 源地址，不带路径、查询、用户信息。仅 HTTPS 或本机回环 HTTP |
+| `PM_HOST_TOKEN` | live 必填，由密钥管理器提供具有所需权限的 Bearer 令牌值，避免多余权限 |
+| `PM_CONSOLE_PASSWORD` | live 必填，16 至 256 字符，必须与 Host 令牌不同 |
+| `PM_DB` | live 默认 `.state/ops.sqlite`。目录需可写且仅限运维进程访问。不同 Host 各用独立库 |
+| `PM_ALLOW_MAINTENANCE` | live 默认禁写，只有 `1` 允许尝试维护切换，仍需 Host 授权 |
+| `PM_LEGACY_GOLDBACH` | 默认关闭。仅连接仍提供四个旧版读接口的 Host 时设为 `1` |
 
-## Historical Context (V1.2 — Retired)
+## 数据和操作边界
 
-This repository previously hosted a standalone read-only Python + single-page HTML admin panel (V1.2). Monitoring continues to live in `ProofMesh-observability`, and all admin console workflows now live in `proofmesh-web` (`/admin`).
+- `backend/upstream.py` 仅访问固定路径，不跟随重定向。默认并行读取集群 live、管理员 overview、验证池、settings 和 runtime。单源失败单独标记。`metrics.py`、`tools.py` 对允许的字段做投影，浏览器不接收上游原始响应或 Host 凭据。
+- 每 30 秒采集。SQLite 按秒保留最近 7 天的汇总值，操作记录最多 50 条且同样按 7 天过期。分模型表显示当前累计快照，时间范围只影响趋势与导出。探索用量已包含在自报总量中，无法据此开具费用账单。缺测、计数回退以及浏览器无法安全表示的整数不产生虚构增量。
+- 单进程、单操作员。会话在内存中存活 8 小时，重启清空。写入要求同源、会话、CSRF、预期状态和明确确认词。唯一的 Host 写入为 `POST /api/admin/maintenance`。切换前后回读，遇到未知结果先核实，禁止自动重试。不要同时从两个后台操作同一开关。
+- 当前记录用于排障，无法提供多人身份归因或不可篡改的合规审计。多人共用之前需要接入个人身份、权限分层和独立持久审计。请保持单个 Uvicorn worker，避免多进程会话分离和重复采样。
 
-![管理视图渲染效果（历史 mock 数据预览）](docs/preview-admin-view-mock.png)
+## 检查
+
+```sh
+uv run --locked python -B -m unittest discover
+uv run --locked ruff check backend tests
+uv run --locked ruff format --check backend tests
+npm --prefix web test
+npm --prefix web run build
+npm --prefix web run test:e2e
+```
+
+最后一项需要本机安装 Chrome，可用 `CHROME_PATH` 指定可执行文件。浏览器用例会从根目录的 `.venv` 启动临时演示服务，可用 `PM_TEST_PYTHON` 指定其他解释器。覆盖三种视口、趋势交互、筛选、CSV、维护开关和操作记录。测试仅使用演示或模拟上游。
