@@ -1,0 +1,26 @@
+{
+  "name": "proofmesh-ops",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "node --test tests/browser/*.test.mjs"
+  },
+  "dependencies": {
+    "lucide-react": "0.562.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.10",
+    "@types/react-dom": "^19.2.3",
+    "typescript": "5.9.3",
+    "vite": "8.4.3",
+    "playwright-core": "1.58.2"
+  }
+}

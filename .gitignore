@@ -1,3 +1,13 @@
 .token
 __pycache__/
 *.pyc
+
+.env
+.env.*
+.venv/
+.state/
+*.sqlite*
+node_modules/
+web/dist/
+.ruff_cache/
+*.log

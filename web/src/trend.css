@@ -1,0 +1,198 @@
+.trend {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 340px;
+}
+.trend .panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 12px;
+}
+.trend h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.trend h2 svg {
+  color: var(--accent);
+}
+.trend-switch {
+  display: flex;
+  gap: 2px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  padding: 3px;
+  border-radius: 9px;
+}
+.trend-switch button {
+  padding: 5px 10px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  border-radius: 6px;
+  border: 0;
+  cursor: pointer;
+}
+.trend-switch button:hover {
+  color: var(--ink);
+}
+.trend-switch button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--paper);
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px #14234c17,
+    0 0 0 1px #14234c08;
+}
+.trend-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+}
+.trend-caption > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink);
+  font-weight: 500;
+}
+.trend-caption > span:first-child::before {
+  content: '';
+  width: 15px;
+  height: 3px;
+  border-radius: 3px;
+  background: var(--accent);
+}
+.trend-caption > span + span {
+  margin-inline-start: auto;
+}
+.trend .empty {
+  display: grid;
+  place-items: center;
+  flex: 1;
+  text-align: center;
+}
+.trend-plot {
+  position: relative;
+  flex: 1;
+  min-height: 178px;
+  margin: 23px 15px 32px 49px;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: crosshair;
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+}
+.trend-plot:focus-visible,
+.trend-switch button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.trend-plot > * {
+  position: absolute;
+  pointer-events: none;
+}
+.trend-plot > svg {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.trend-grid {
+  inset-inline: 0;
+  border-top: 1px dashed var(--line);
+}
+.trend-grid:nth-child(5) {
+  border-top-style: solid;
+}
+.trend-grid > span {
+  position: absolute;
+  right: calc(100% + 10px);
+  transform: translateY(-50%);
+  white-space: nowrap;
+}
+.trend-times {
+  inset: calc(100% + 12px) 0 auto;
+}
+.trend-times > span {
+  position: absolute;
+  transform: translateX(-50%);
+}
+.trend-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--accent);
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+}
+.trend-dot.active {
+  width: 10px;
+  height: 10px;
+  box-shadow: 0 0 0 4px #6366f121;
+  border: 2px solid white;
+}
+.trend-guide {
+  inset-block: 0;
+  border-left: 1px dashed var(--accent);
+  opacity: 0.55;
+}
+.trend-guide.horizontal {
+  inset: auto 0;
+  border-top: 1px dashed var(--accent);
+  opacity: 0.35;
+}
+.trend-tip {
+  width: min(210px, 100%);
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: #1d2339;
+  box-shadow: 0 6px 14px #14234c20;
+  color: #c2c9df;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+}
+.trend-tip strong {
+  display: block;
+  color: white;
+  font-size: 13px;
+  margin-top: 3px;
+}
+@container (max-width: 430px) {
+  .trend .panel-head {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .trend-switch button {
+    flex: auto;
+    min-height: 34px;
+    padding-inline: 3px;
+  }
+  .trend-caption {
+    column-gap: 8px;
+    font-size: 11px;
+  }
+  .trend-plot {
+    font-size: 11px;
+    margin-inline: 44px 12px;
+  }
+  .trend-plot path[stroke] {
+    stroke-width: 2px;
+  }
+  .trend-grid > span {
+    right: calc(100% + 9px);
+  }
+  .trend-times > span:nth-child(even):not(:last-child),
+  .trend-times > span:nth-child(7):not(:last-child) {
+    display: none;
+  }
+}
