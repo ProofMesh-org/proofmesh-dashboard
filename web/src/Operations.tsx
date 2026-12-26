@@ -17,6 +17,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import { fmtTime } from './api'
+import { HostProbePanel } from './HostProbePanel'
 import type { OpsSummary, Overview, Session, WorkerRow } from './types'
 import './operations.css'
 
@@ -111,6 +112,8 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
 
   return (
     <div className="stack ops-fleet">
+      <HostProbePanel refreshTick={data.snapshot.at} />
+
       <dl className="panel ops-stats numeric">
         <div>
           <dt>

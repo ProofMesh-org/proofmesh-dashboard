@@ -18,6 +18,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .demo import demo_raw
+from .host_probe import (
+    PROBE_WINDOWS,
+    HostProbeSampler,
+    compact_probe_row,
+    demo_host_probe_series,
+    demo_host_probe_snapshot,
+    summarize_billing,
+)
 from .metrics import normalize
 from .ops import ops_summary, redact_secrets
 from .storage import Store
@@ -164,6 +172,8 @@ def create_app(env=None):
     snapshot = None
     cards = []
     last_raw = {}
+    last_probe: dict[str, Any] | None = None
+    probe_sampler = None if demo else HostProbeSampler(env)
     demo_maintenance = False
     actor = "demo" if demo else "operator"
     secrets_to_scrub = [s for s in (host_token, password) if s]
@@ -172,13 +182,22 @@ def create_app(env=None):
         return _public(redact_secrets(payload, secrets_to_scrub))
 
     async def collect():
-        nonlocal snapshot, cards, last_raw
+        nonlocal snapshot, cards, last_raw, last_probe
         at = int(time.time())
         raw = demo_raw(at, demo_maintenance) if demo else await upstream.fetch()
         sample = normalize(raw, at)
         projected = tools(raw)
         store.record(sample)
         snapshot, cards, last_raw = sample, projected, raw
+        if demo:
+            last_probe = demo_host_probe_snapshot(at)
+        elif probe_sampler is not None:
+            try:
+                probed = await asyncio.to_thread(probe_sampler.sample, at)
+                store.record_host_probe(compact_probe_row(probed))
+                last_probe = probed
+            except Exception:  # noqa: BLE001 - isolate local probe errors from Host sampling
+                logging.getLogger(__name__).warning("Host probe sample failed.")
 
     async def sampler():
         while True:
@@ -406,6 +425,48 @@ def create_app(env=None):
     async def ops_summary_route(request: Request):
         session(request)
         return safe_ops(ops_summary(last_raw))
+
+    @app.get("/api/ops/host-probe")
+    async def ops_host_probe(
+        request: Request, window: str = "1h", refresh: bool = False
+    ):
+        nonlocal last_probe
+        session(request)
+        if window not in PROBE_WINDOWS:
+            raise HTTPException(422, "不支持的探针时间范围")
+        window_seconds, step = PROBE_WINDOWS[window]
+        async with lock:
+            at = int(time.time())
+            if demo:
+                latest = demo_host_probe_snapshot(at)
+                series = demo_host_probe_series(at - window_seconds, at, step)
+                payload = summarize_billing(
+                    series,
+                    latest,
+                    window_key=window,
+                    window_seconds=window_seconds,
+                )
+            else:
+                if probe_sampler is None:
+                    raise HTTPException(503, "宿主机探针未初始化")
+                if last_probe is None or (refresh and at - int(last_probe["at"]) >= 5):
+                    probed = await asyncio.to_thread(probe_sampler.sample, at)
+                    store.record_host_probe(compact_probe_row(probed))
+                    last_probe = probed
+                latest = last_probe
+                end = int(latest["at"])
+                start = end - window_seconds
+                series = store.host_probe_series(start - step + 1, end, step)
+                payload = summarize_billing(
+                    series,
+                    latest,
+                    window_key=window,
+                    window_seconds=window_seconds,
+                    traffic_price_cny=probe_sampler.traffic_price_cny,
+                    bw_tier1_cny=probe_sampler.bw_tier1_cny,
+                    bw_tier2_cny=probe_sampler.bw_tier2_cny,
+                )
+        return safe_ops(payload)
 
     @app.get("/api/ops/tasks")
     async def ops_tasks(request: Request):

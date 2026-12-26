@@ -60,6 +60,9 @@ class Store:
                 id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
                 action TEXT NOT NULL, actor TEXT NOT NULL, result TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS host_probe (
+                at INTEGER PRIMARY KEY, data TEXT NOT NULL
+            );
         """)
 
     def close(self) -> None:
@@ -72,11 +75,13 @@ class Store:
             """SELECT MAX(at) - ? FROM (
                    SELECT MAX(at) AS at FROM samples
                    UNION ALL SELECT MAX(at) FROM audit
+                   UNION ALL SELECT MAX(at) FROM host_probe
                )""",
             (_WEEK,),
         ).fetchone()
         self._db.execute("DELETE FROM samples WHERE at < ?", (cutoff,))
         self._db.execute("DELETE FROM audit WHERE at < ?", (cutoff,))
+        self._db.execute("DELETE FROM host_probe WHERE at < ?", (cutoff,))
 
     def record(self, snapshot: dict) -> None:
         self.record_many([snapshot])
@@ -130,3 +135,30 @@ class Store:
             {"action": action, "actor": actor, "result": result, "at": at}
             for action, actor, result, at in rows
         ]
+
+    def record_host_probe(self, row: dict) -> None:
+        at = row.get("at")
+        if type(at) is not int:
+            raise ValueError("host_probe at must be an integer Unix timestamp")
+        payload = {k: v for k, v in row.items() if k != "at"}
+        encoded = json.dumps(payload, separators=(",", ":"))
+        with self._lock, self._db:
+            self._db.execute(
+                """INSERT INTO host_probe(at, data) VALUES (?, ?)
+                   ON CONFLICT(at) DO UPDATE SET data = excluded.data""",
+                (at, encoded),
+            )
+            self._expire()
+
+    def host_probe_series(self, start: int, end: int, step: int) -> list[dict]:
+        if type(step) is not int or step < 1:
+            raise ValueError("step must be a positive number of seconds")
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT at, data FROM host_probe WHERE at IN (
+                       SELECT MAX(at) FROM host_probe WHERE at BETWEEN ? AND ?
+                       GROUP BY (at - ?) / ?
+                   ) ORDER BY at""",
+                (start, end, start, step),
+            ).fetchall()
+        return [{"at": at, **json.loads(data)} for at, data in rows]
