@@ -1,0 +1,242 @@
+.wb-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 12px;
+}
+.wb-stat {
+  background: var(--wash);
+  border-radius: 9px;
+  padding: 11px 13px;
+}
+.wb-stat small {
+  display: block;
+  margin-bottom: 3px;
+}
+.wb-stat b {
+  font-size: 19px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.wb-schedule {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 10px 13px;
+  background: #f3f5fc;
+  border-radius: 9px;
+  font-size: 13px;
+}
+.wb-schedule a {
+  margin-left: auto;
+  font-weight: 550;
+}
+.wb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.wb-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wb-chip {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: var(--wash);
+  color: #4f5c74;
+  border: 1px solid transparent;
+}
+.wb-chip:hover {
+  border-color: #c5c8f0;
+  color: var(--accent);
+}
+.wb-chip[aria-pressed='true'] {
+  background: #eeeffe;
+  color: var(--accent);
+  border-color: #b8bbf5;
+  font-weight: 600;
+}
+.wb-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.wb-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.btn.sm {
+  min-height: 29px;
+  padding: 3px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.btn.danger {
+  color: var(--bad);
+  border-color: #f2cbc9;
+  background: #fff8f7;
+}
+.btn.danger:hover:enabled {
+  background: #ffecea;
+  border-color: var(--bad);
+  color: var(--bad);
+}
+.wb-cell-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  white-space: normal;
+  word-break: break-word;
+}
+.wb-wrap {
+  white-space: normal !important;
+  max-width: 340px;
+  word-break: break-word;
+}
+.wb-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.wb-form-grid .wide {
+  grid-column: 1 / -1;
+}
+.wb-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.wb-field select,
+.wb-field textarea,
+.wb-field input {
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid #d6dce7;
+  padding: 8px 11px;
+  background: #fff;
+  font: inherit;
+}
+.wb-field textarea {
+  resize: vertical;
+  min-height: 76px;
+}
+.wb-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.wb-check input {
+  width: auto;
+  margin: 0;
+}
+.wb-modal {
+  width: min(560px, 95vw);
+}
+.wb-modal-lg {
+  width: min(760px, 96vw);
+}
+.wb-kv {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+.wb-kv dt {
+  color: var(--muted);
+}
+.wb-kv dd {
+  margin: 0;
+  word-break: break-word;
+}
+.wb-activity-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.wb-activity-item + .wb-activity-item {
+  border-top: 1px solid var(--line);
+}
+.wb-activity-meta {
+  min-width: 0;
+  flex: 1;
+}
+.wb-activity-meta code {
+  font-size: 12px;
+  color: var(--ink);
+}
+.wb-tabs {
+  display: inline-flex;
+  background: #eaeef5;
+  padding: 3px;
+  border-radius: 9px;
+  gap: 3px;
+}
+.wb-tabs button {
+  padding: 6px 14px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: #586379;
+}
+.wb-tabs button[aria-selected='true'] {
+  background: #fff;
+  color: var(--accent);
+  font-weight: 620;
+  box-shadow: 0 1px 4px #1b234418;
+}
+.wb-setting-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: #fbfcff;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wb-setting-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+.wb-inline-input {
+  width: 72px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.wb-alert-msg {
+  color: var(--ink);
+  font-weight: 500;
+}
+.wb-sub-banner {
+  padding: 10px 13px;
+  border-radius: 9px;
+  font-size: 13px;
+  background: #fff0ee;
+  color: var(--bad);
+}
+.wb-sub-banner.ok {
+  background: #e5f7f2;
+  color: var(--good);
+}
+@media (max-width: 820px) {
+  .wb-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
