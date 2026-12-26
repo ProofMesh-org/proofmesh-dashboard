@@ -9,53 +9,41 @@ import {
   ChevronRight,
   CircleAlert,
   FileClock,
+  KeyRound,
   LayoutGrid,
+  ListChecks,
   LogOut,
+  Megaphone,
   Menu,
   RefreshCw,
   ShieldCheck,
+  UserCheck,
   Wrench,
   X,
 } from 'lucide-react'
 import './style.css'
+import { api, errorMessage, Failure } from './api'
 import { Home, Usage } from './Overview'
 import { AuditLog, Fleet, Tools } from './Operations'
-import type { Session, Overview } from './types'
+import { AccessPage, AttributionPage, ConfigPage, TasksPage } from './Workbench'
+import type { OpsSummary, Overview, Session } from './types'
 
 const pages = [
-  ['home', '运行概览', LayoutGrid],
-  ['usage', '消费分析', ChartNoAxesCombined],
-  ['fleet', '验证池', Boxes],
-  ['tools', '运维工具', Wrench],
-  ['audit', '操作记录', FileClock],
+  ['home', '运行概览', LayoutGrid, '监控中心'],
+  ['usage', '消费分析', ChartNoAxesCombined, null],
+  ['fleet', '验证池', Boxes, null],
+  ['tasks', '任务与提案', ListChecks, '运维操作'],
+  ['config', '公告与设置', Megaphone, null],
+  ['access', '成员与令牌', KeyRound, null],
+  ['attribution', '节点归属', UserCheck, null],
+  ['tools', '运维工具', Wrench, '系统管理'],
+  ['audit', '操作记录', FileClock, null],
 ] as const
+
 function current() {
   return pages.find(([id]) => id === location.hash.slice(1)) ?? pages[0]
 }
-class Failure extends Error {
-  status = 0
-}
-async function api<T>(path: string, body?: object, csrf?: string): Promise<T> {
-  const response = await fetch('/api/' + path, {
-    method: body ? 'POST' : 'GET',
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(30000),
-  })
-  const result = await response.json().catch(() => null)
-  if (!response.ok || result == null) {
-    const err = new Failure(typeof result?.detail === 'string' ? result.detail : '服务暂时不可用')
-    err.status = response.status
-    throw err
-  }
-  return result
-}
-function message(e: unknown) {
-  return e instanceof Failure ? e.message : '连接中断，请检查控制台服务'
-}
+
 function Brand() {
   return (
     <div className="brand">
@@ -69,6 +57,7 @@ function Brand() {
     </div>
   )
 }
+
 function Login({ done }: { done: (s: Session) => void }) {
   const [err, setErr] = useState(''),
     [busy, setBusy] = useState(false)
@@ -83,7 +72,7 @@ function Login({ done }: { done: (s: Session) => void }) {
           try {
             done(await api<Session>('login', { password: new FormData(e.currentTarget).get('password') }))
           } catch (e) {
-            setErr(message(e))
+            setErr(errorMessage(e))
           } finally {
             setBusy(false)
           }
@@ -103,6 +92,7 @@ function Login({ done }: { done: (s: Session) => void }) {
     </div>
   )
 }
+
 function Confirm({
   enabled,
   demo,
@@ -165,11 +155,12 @@ function Confirm({
     </dialog>
   )
 }
+
 function Console({ session, exit }: { session: Session; exit: () => void }) {
   const [page, setPage] = useState(current),
     [hours, setHours] = useState(24),
     [menu, open] = useState(false)
-  const [result, setResult] = useState<{ data: Overview; hours: number }>()
+  const [result, setResult] = useState<{ data: Overview; ops?: OpsSummary; hours: number }>()
   const [error, setError] = useState(''),
     [busy, setBusy] = useState(false),
     [success, setSuccess] = useState('')
@@ -179,8 +170,10 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
   const [id, label] = page
   const demo = session.mode === 'demo'
   const data = result?.data
+  const ops = result?.ops
   const snap = data?.snapshot
   const chart = id === 'home' || id === 'usage'
+
   useEffect(() => {
     function navigate() {
       setPage(current())
@@ -198,23 +191,29 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
       window.removeEventListener('keydown', escape)
     }
   }, [])
+
   useEffect(() => {
     document.title = label + ' · ProofMesh'
   }, [label])
+
   function failed(e: unknown) {
     if (e instanceof Failure && e.status === 401) {
       exit()
       return
     }
-    setError(message(e))
+    setError(errorMessage(e))
   }
+
   async function load(force = false) {
     const number = ++seq.current
     setBusy(true)
     try {
-      const data = await api<Overview>('overview?hours=' + hours + (force ? '&refresh=true' : ''))
+      const [ov, summary] = await Promise.all([
+        api<Overview>('overview?hours=' + hours + (force ? '&refresh=true' : '')),
+        api<OpsSummary>('ops/summary').catch(() => undefined),
+      ])
       if (number === seq.current) {
-        setResult({ data, hours })
+        setResult({ data: ov, ops: summary, hours })
         setError('')
       }
     } catch (e) {
@@ -223,6 +222,7 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
       if (number === seq.current) setBusy(false)
     }
   }
+
   useEffect(() => {
     void load()
     const tick = () => {
@@ -236,6 +236,7 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
       document.removeEventListener('visibilitychange', tick)
     }
   }, [hours])
+
   async function send(confirmation: string) {
     setSending(true)
     setSuccess('')
@@ -256,20 +257,23 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
       setSending(false)
     }
   }
+
   const unavailable = snap?.services.filter((s) => s.status !== 'retired' && s.status !== 'ok').length ?? 0
+  const pendingProposals = ops?.outcomes.pending_replan_proposals ?? 0
+
   return (
     <div className={'layout' + (menu ? ' mobile-open' : '')}>
       {menu && <button className="scrim" aria-label="收起菜单" onClick={() => open(false)} />}
       <aside className="sidebar" id="navigation">
         <Brand />
         <nav aria-label="主菜单">
-          {pages.map(([p, name, Icon], i) => (
+          {pages.map(([p, name, Icon, section]) => (
             <div key={p}>
-              {i === 0 && <small>监控中心</small>}
-              {i === 3 && <small>服务管理</small>}
+              {section && <small>{section}</small>}
               <a href={'#' + p} onClick={() => open(false)} aria-current={p === id ? 'page' : undefined}>
                 <Icon size={18} />
                 <span>{name}</span>
+                {p === 'tasks' && pendingProposals > 0 && <em>{pendingProposals}</em>}
                 {p === 'tools' && !!snap?.alerts.length && <em>{snap.alerts.length}</em>}
               </a>
             </div>
@@ -284,7 +288,7 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
           </div>
           <div className="identity">
             <ShieldCheck size={19} />
-            {demo ? '演示会话' : session.writable ? '操作员' : '只读会话'}
+            {demo ? '演示会话' : session.writable ? '操作员（可写）' : '只读会话'}
             {!demo && (
               <button
                 aria-label="退出登录"
@@ -393,8 +397,22 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
             <>
               {id === 'home' && <Home {...result} />}
               {id === 'usage' && <Usage {...result} />}
-              {id === 'fleet' && <Fleet data={result.data} />}
-              {id === 'tools' && <Tools data={result.data} session={session} onChange={showChange} />}
+              {id === 'fleet' && <Fleet data={result.data} ops={result.ops} />}
+              {id === 'tasks' && (
+                <TasksPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
+              )}
+              {id === 'config' && (
+                <ConfigPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
+              )}
+              {id === 'access' && (
+                <AccessPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
+              )}
+              {id === 'attribution' && (
+                <AttributionPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
+              )}
+              {id === 'tools' && (
+                <Tools data={result.data} ops={result.ops} session={session} onChange={showChange} />
+              )}
               {id === 'audit' && <AuditLog data={result.data} />}
             </>
           )}
@@ -410,13 +428,14 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
     </div>
   )
 }
+
 function App() {
   const [session, set] = useState<Session>(),
     [error, fail] = useState('')
   useEffect(() => {
     api<Session>('session')
       .then(set)
-      .catch((e) => fail(message(e)))
+      .catch((e) => fail(errorMessage(e)))
   }, [])
   if (!session)
     return (
@@ -434,4 +453,5 @@ function App() {
   if (!session.authenticated) return <Login done={set} />
   return <Console session={session} exit={() => set({ ...session, authenticated: false, csrf: '' })} />
 }
+
 createRoot(document.getElementById('root')!).render(<App />)

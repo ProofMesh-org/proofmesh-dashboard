@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   Activity,
   Bell,
@@ -6,19 +6,22 @@ import {
   Clock3,
   Cpu,
   History,
+  KeyRound,
   Layers,
   ListOrdered,
   LockKeyhole,
   Network,
+  Search,
   Server,
   SlidersHorizontal,
   Wrench,
 } from 'lucide-react'
-import type { Overview, Session } from './types'
+import { fmtTime } from './api'
+import type { OpsSummary, Overview, Session, WorkerRow } from './types'
 import './operations.css'
 
 const number = new Intl.NumberFormat('zh-CN')
-function count(value: number | null) {
+function count(value: number | null | undefined) {
   if (value == null || !Number.isFinite(value)) return '—'
   return value > Number.MAX_SAFE_INTEGER ? `≈${value.toExponential(3)}` : number.format(value)
 }
@@ -77,10 +80,35 @@ function Table({ name, headings, children }: { name: string; headings: string[];
   )
 }
 
-export function Fleet({ data }: { data: Overview }) {
+function isCooling(w: WorkerRow) {
+  if (w.health_status === 'COOLDOWN' && w.cooldown_reason !== 'PRINCIPAL') return true
+  return typeof w.cooldown_until === 'number' && w.cooldown_until * 1000 > Date.now()
+}
+
+export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
   const { metrics, capacity, jobs, builds } = data.snapshot
   const { busy, slots } = metrics
   const hasRatio = busy != null && slots != null && slots > 0 && busy >= 0 && busy <= slots
+  const [workerSearch, setWorkerSearch] = useState('')
+  const [showUnreported, setShowUnreported] = useState(false)
+
+  const workers = ops?.workers ?? []
+  const needle = workerSearch.trim().toLowerCase()
+  const filteredWorkers = workers.filter(
+    (w) =>
+      !needle ||
+      w.worker_id.toLowerCase().includes(needle) ||
+      (w.display_name ?? '').toLowerCase().includes(needle) ||
+      (w.member_id ?? '').toLowerCase().includes(needle) ||
+      w.status.toLowerCase().includes(needle),
+  )
+
+  const reportedCapacity = capacity.filter((r) => r.workers != null || r.free != null || r.queued != null)
+  const visibleCapacity = showUnreported || !reportedCapacity.length ? capacity : reportedCapacity
+  const hiddenTiers = capacity.length - reportedCapacity.length
+  const perf = ops?.pool_perf
+  const leases = ops?.activity.leases ?? []
+
   return (
     <div className="stack ops-fleet">
       <dl className="panel ops-stats numeric">
@@ -119,6 +147,150 @@ export function Fleet({ data }: { data: Overview }) {
         </div>
       </dl>
 
+      {perf && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>
+              <Activity size={17} />
+              验证池运行性能（外部 Verifier 近期窗口）
+            </h2>
+            <div className="wb-tags">
+              {Object.entries(perf.attempt_classes).map(([cls, n]) => (
+                <span key={cls} className={`tag ${cls === 'passed' ? 'ok' : ''}`}>
+                  {cls}: {count(n)}
+                </span>
+              ))}
+            </div>
+          </div>
+          <div className="wb-strip numeric">
+            <div className="wb-stat">
+              <small>单次编译耗时 P50 / P95</small>
+              <b>
+                {perf.attempt_p50_ms != null ? `${(perf.attempt_p50_ms / 1000).toFixed(1)}s` : '—'} /{' '}
+                {perf.attempt_p95_ms != null ? `${(perf.attempt_p95_ms / 1000).toFixed(1)}s` : '—'}
+              </b>
+            </div>
+            <div className="wb-stat">
+              <small>峰值内存 P50 / P95</small>
+              <b>
+                {perf.rss_p50_mb != null ? `${(perf.rss_p50_mb / 1024).toFixed(2)}GB` : '—'} /{' '}
+                {perf.rss_p95_mb != null ? `${(perf.rss_p95_mb / 1024).toFixed(2)}GB` : '—'}
+              </b>
+            </div>
+            <div className="wb-stat">
+              <small>峰值内存 Max</small>
+              <b>{perf.rss_max_mb != null ? `${(perf.rss_max_mb / 1024).toFixed(2)} GB` : '—'}</b>
+            </div>
+            <div className="wb-stat">
+              <small>副本结论冲突</small>
+              <b>{count(perf.quorum_conflicts)}</b>
+            </div>
+          </div>
+        </section>
+      )}
+
+      <section className="panel">
+        <div className="panel-head">
+          <h2>
+            <Server size={17} />
+            验证节点明细
+            <span className="tag">{filteredWorkers.length} 台</span>
+          </h2>
+          <label className="search">
+            <Search size={16} />
+            <input
+              type="search"
+              placeholder="按节点 ID / 成员 / 状态筛选"
+              value={workerSearch}
+              onChange={(e) => setWorkerSearch(e.target.value)}
+            />
+          </label>
+        </div>
+        {filteredWorkers.length ? (
+          <div className="table-scroll">
+            <table className="data-table" aria-label="验证节点明细">
+              <thead>
+                <tr>
+                  <th>节点 / 成员</th>
+                  <th>状态与授权</th>
+                  <th>版本 / 环境</th>
+                  <th>槽位 / 作业</th>
+                  <th>回执 / 蜜罐 / 故障</th>
+                  <th>健康 / 最近心跳</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredWorkers.map((w) => {
+                  const cooling = isCooling(w)
+                  return (
+                    <tr key={w.worker_id}>
+                      <td>
+                        <strong>{w.display_name || w.worker_id}</strong>
+                        {w.display_name && <span className="wb-cell-sub">{w.worker_id}</span>}
+                        {w.member_id && <span className="wb-cell-sub">成员 {w.member_id}</span>}
+                      </td>
+                      <td>
+                        <div className="wb-tags">
+                          {w.quarantined ? (
+                            <span className="tag bad">已熔断隔离</span>
+                          ) : (
+                            <span className={`tag ${w.status === 'ONLINE' ? 'ok' : ''}`}>
+                              {w.status === 'ONLINE' ? '在线' : w.status}
+                            </span>
+                          )}
+                          <span className={`tag ${w.trusted ? 'ok' : ''}`}>
+                            {w.trusted ? '可信' : w.shared_drafts ? '共享草稿' : '草稿'}
+                          </span>
+                          {!w.quarantined && w.trusted && w.trusted_dispatch != null && (
+                            <span className={`tag ${w.trusted_dispatch ? 'ok' : ''}`}>
+                              {w.trusted_dispatch ? '正式 L1' : w.probe_pending ? '待自检' : '暂停正式'}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <code>{w.worker_version || '—'}</code>
+                        <span className="wb-cell-sub">
+                          {w.environment_id || w.backend} {w.capability ? `· ${w.capability}` : ''}
+                        </span>
+                      </td>
+                      <td className="numeric">
+                        {count(w.active_jobs)} / {count(w.max_concurrency)}
+                        {w.available_slots != null && (
+                          <span className="wb-cell-sub">空闲槽位 {count(w.available_slots)}</span>
+                        )}
+                      </td>
+                      <td className="numeric">
+                        {w.verification_checks != null
+                          ? `回执 ${count(w.verification_checks)} · 故障 ${count(w.environment_faults)}`
+                          : `完成 ${count(w.jobs_completed)} · 失败 ${count(w.jobs_failed)}`}
+                        {(w.canary_passed != null || w.canary_failed != null) && (
+                          <span className="wb-cell-sub">
+                            蜜罐 {count(w.canary_passed)} 通过 / {count(w.canary_failed)} 失败
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        {w.quarantined ? (
+                          <span className="tag bad">{w.quarantine_reason || '已隔离'}</span>
+                        ) : (
+                          <span className={`tag ${cooling ? 'bad' : w.status === 'ONLINE' ? 'ok' : ''}`}>
+                            {cooling ? `冷静中 ${w.cooldown_reason || ''}` : w.health_status || '正常'}
+                          </span>
+                        )}
+                        <span className="wb-cell-sub">{fmtTime(w.last_heartbeat_at)}</span>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="empty">{workers.length ? '没有匹配的验证节点' : '暂无已登记的验证节点明细'}</div>
+        )}
+      </section>
+
       <div className="grid-two">
         <section className="panel">
           <div className="panel-head">
@@ -126,11 +298,16 @@ export function Fleet({ data }: { data: Overview }) {
               <Layers size={17} />
               验证容量
             </h2>
+            {hiddenTiers > 0 && (
+              <button type="button" className="btn sm" onClick={() => setShowUnreported((v) => !v)}>
+                {showUnreported ? '仅看已上报档位' : `显示未上报 (${hiddenTiers})`}
+              </button>
+            )}
           </div>
-          {capacity.length ? (
+          {visibleCapacity.length ? (
             <>
               <Table name="各档位验证容量" headings={['档位', '节点', '空闲槽位', '排队']}>
-                {capacity.map((row) => (
+                {visibleCapacity.map((row) => (
                   <tr key={row.tier}>
                     <td>{row.tier}</td>
                     <td>{count(row.workers)}</td>
@@ -149,7 +326,7 @@ export function Fleet({ data }: { data: Overview }) {
           <div className="panel-head">
             <h2>
               <Activity size={17} />
-              验证队列
+              验证队列（近期窗口）
             </h2>
           </div>
           {jobs.length ? (
@@ -172,14 +349,48 @@ export function Fleet({ data }: { data: Overview }) {
         </section>
       </div>
 
-      <section className="panel">
-        <div className="panel-head">
-          <h2>
-            <Blocks size={17} />
-            模块构建
-          </h2>
-        </div>
-        {builds.length ? (
+      {leases.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>
+              <KeyRound size={17} />
+              活跃队列租约
+              <span className="tag">{leases.length} 条</span>
+            </h2>
+          </div>
+          <div className="table-scroll">
+            <table className="data-table" aria-label="活跃队列租约">
+              <thead>
+                <tr>
+                  <th>队列 / 资源</th>
+                  <th>持有者</th>
+                  <th>到期时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                {leases.map((l, i) => (
+                  <tr key={`${l.queue}-${i}`}>
+                    <td>
+                      <code>{l.queue || '—'}</code>
+                    </td>
+                    <td>{l.holder || '—'}</td>
+                    <td className="numeric">{fmtTime(l.expires_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {builds.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>
+              <Blocks size={17} />
+              模块构建
+            </h2>
+          </div>
           <Table name="模块构建" headings={['模块', '状态', '尝试次数', '等待作业']}>
             {builds.map((row, index) => (
               <tr key={`${row.module}-${index}`}>
@@ -194,10 +405,8 @@ export function Fleet({ data }: { data: Overview }) {
               </tr>
             ))}
           </Table>
-        ) : (
-          <div className="empty">暂无模块构建记录</div>
-        )}
-      </section>
+        </section>
+      )}
     </div>
   )
 }
@@ -239,13 +448,19 @@ export function alertLabel(code: string) {
   return alertsByCode.get(code) ?? '集群提醒'
 }
 
-type ToolsProps = { data: Overview; session: Session; onChange: (enabled: boolean) => void }
+type ToolsProps = { data: Overview; ops?: OpsSummary; session: Session; onChange: (enabled: boolean) => void }
 
-export function Tools({ data, session, onChange }: ToolsProps) {
+export function Tools({ data, ops, session, onChange }: ToolsProps) {
   const { maintenance, services, alerts } = data.snapshot
   const writable = session.authenticated && session.writable && !!session.csrf
   const known = typeof maintenance === 'boolean'
   const live = services.find((s) => s.key === 'live')?.status === 'ok'
+  const activeServices = services.filter((s) => s.status !== 'retired')
+  const visibleTools = data.tools.filter((t) => t.key !== 'goldbach' || activeServices.length > 5)
+  const alertRows = ops?.alerts?.length
+    ? ops.alerts
+    : alerts.map((a) => ({ code: a.code, severity: a.severity, message: null as string | null }))
+
   return (
     <div className="stack ops-tools">
       <section className="panel ops-maintenance">
@@ -262,7 +477,7 @@ export function Tools({ data, session, onChange }: ToolsProps) {
               ? '无法确认当前状态，已禁止切换。'
               : session.mode === 'demo'
                 ? '演示操作只会改变模拟状态。'
-                : '维护期间，主机将拒绝大部分 API 请求。'}
+                : '维护期间，主机将拒绝大部分 API 与 MCP 请求。'}
             {!writable && ' 当前会话为只读。'}
           </p>
         </div>
@@ -283,13 +498,13 @@ export function Tools({ data, session, onChange }: ToolsProps) {
           <div className="panel-head">
             <h2>
               <Network size={17} />
-              服务状态
+              核心数据源状态
             </h2>
           </div>
-          {services.length ? (
+          {activeServices.length ? (
             <dl className="ops-list ops-services">
-              {services.map(({ key, status }) => {
-                const tone = status === 'ok' ? 'ok' : status === 'retired' ? '' : 'bad'
+              {activeServices.map(({ key, status }) => {
+                const tone = status === 'ok' ? 'ok' : 'bad'
                 return (
                   <div key={key}>
                     <dt>{serviceNames.get(key) ?? key}</dt>
@@ -311,12 +526,12 @@ export function Tools({ data, session, onChange }: ToolsProps) {
               集群告警
             </h2>
           </div>
-          {alerts.length ? (
+          {alertRows.length ? (
             <ul className="ops-list">
-              {alerts.map(({ code, severity }, i) => (
+              {alertRows.map(({ code, severity, message }, i) => (
                 <li key={`${code}-${i}`}>
                   <span>
-                    {alertLabel(code)}
+                    {message || alertLabel(code)}
                     <code className="subtle">{code}</code>
                   </span>
                   <span
@@ -341,9 +556,9 @@ export function Tools({ data, session, onChange }: ToolsProps) {
           </h2>
           <span className="tag">只读</span>
         </div>
-        {data.tools.length ? (
+        {visibleTools.length ? (
           <div className="ops-summaries">
-            {data.tools.map(({ key, title, rows }) => (
+            {visibleTools.map(({ key, title, rows }) => (
               <section key={key}>
                 <h3>{title}</h3>
                 {rows.length ? (
@@ -374,6 +589,19 @@ const actions = new Map([
   ['maintenance.disable', '关闭维护模式'],
   ['login', '登录'],
   ['logout', '退出登录'],
+  ['task.policy', '修改任务策略'],
+  ['proposal.approve', '批准重拆提案'],
+  ['proposal.reject', '驳回重拆提案'],
+  ['token.trust', '授予令牌可信算力'],
+  ['token.untrust', '取消令牌可信算力'],
+  ['token.revoke', '撤销成员令牌'],
+  ['notice.publish', '发布公告 / 调度广播'],
+  ['notice.revoke', '撤销公告'],
+  ['setting.update', '修改运行时设置'],
+  ['tiers.reload', '重载模型分层'],
+  ['github.roles', '修改 GitHub 成员角色'],
+  ['github.remove', '停用 GitHub 成员'],
+  ['node.contributor', '更正节点归属'],
 ])
 const results = new Map([
   ['success', '成功'],
@@ -393,7 +621,7 @@ export function AuditLog({ data }: { data: Overview }) {
         </h2>
         <span className="tag">仅本控制台</span>
       </div>
-      <p className="subtle ops-note">按时间倒序显示本控制台最近 50 条记录。维护请求与执行结果分行记录。</p>
+      <p className="subtle ops-note">按时间倒序显示本控制台最近 50 条写操作与登录记录。维护请求与执行结果分行记录。</p>
       {data.audit.length ? (
         <Table name="本控制台操作记录" headings={['时间（UTC）', '操作', '操作者', '结果']}>
           {data.audit.map(({ at, action, actor, result }, index) => {

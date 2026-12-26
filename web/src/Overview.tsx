@@ -1,23 +1,26 @@
 import {
+  Activity,
   ArrowUpRight,
   Bell,
   Boxes,
   CheckCheck,
   ChevronRight,
-  Clock3,
   Cpu,
   Database,
   FileDown,
   Layers3,
+  ListChecks,
   Network,
+  Radio,
   Search,
   Server,
   Timer,
   TriangleAlert,
 } from 'lucide-react'
 import { useState } from 'react'
+import { fmtDuration, fmtTime } from './api'
 import { alertLabel } from './Operations'
-import type { Metrics, Overview, Sample } from './types'
+import type { Metrics, OpsSummary, Overview, Sample } from './types'
 import { Trend } from './Trend'
 import { increments, curves, type Counter } from './series'
 
@@ -62,10 +65,16 @@ function Spark({ values }: { values: Value[] }) {
     </svg>
   )
 }
-function Cards({ data, hours }: { data: Overview; hours: number }) {
+function Cards({ data, ops, hours }: { data: Overview; ops?: OpsSummary; hours: number }) {
   const m = data.snapshot.metrics
   const d = delta(data, hours, 'tokens'),
     runs = delta(data, hours, 'attempts')
+  const roles = ops?.roles
+  const out = ops?.outcomes
+  const roleDetail =
+    roles && (roles.planner != null || roles.prover != null)
+      ? `Planner ${fmt(roles.planner)} · Prover ${fmt(roles.prover)} · Verifier ${fmt(roles.verifier)}`
+      : '验证工作节点 ' + fmt(m.workers)
   const rows = [
     {
       name: '自报 Token 总量',
@@ -89,15 +98,18 @@ function Cards({ data, hours }: { data: Overview; hours: number }) {
       name: '在线节点',
       value: fmt(m.online),
       icon: Network,
-      detail: '验证工作节点 ' + fmt(m.workers),
+      detail: roleDetail,
       points: data.history.map((p) => p.online),
     },
     {
-      name: '等待核验',
-      value: fmt(m.queued),
-      icon: Clock3,
-      detail: '等待 P95 ' + (m.p95_ms == null ? '—' : fmt(m.p95_ms) + ' ms'),
-      points: data.history.map((p) => p.queued),
+      name: '活跃任务 / 待审批',
+      value: fmt(out?.tasks_active ?? m.active_tasks),
+      icon: ListChecks,
+      detail:
+        out?.pending_replan_proposals != null
+          ? `待审提案 ${fmt(out.pending_replan_proposals)} · 已验证叶 ${fmt(out.verified_leaves ?? m.verified)}`
+          : '已验证叶节点 ' + fmt(m.verified),
+      points: data.history.map((p) => p.active_tasks),
     },
   ]
   return (
@@ -244,13 +256,69 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
     </section>
   )
 }
-type Props = { data: Overview; hours: number }
-export function Home({ data, hours }: Props) {
+type Props = { data: Overview; ops?: OpsSummary; hours: number }
+export function Home({ data, ops, hours }: Props) {
   const { metrics: m, alerts, services } = data.snapshot
   const active = services.filter((x) => x.status !== 'retired')
+  const out = ops?.outcomes
+  const sched = ops?.schedule
+  const perf = ops?.pool_perf
+  const alertRows = ops?.alerts?.length
+    ? ops.alerts
+    : alerts.map((a) => ({ code: a.code, severity: a.severity, message: null as string | null }))
+  const verifications = ops?.activity.verifications ?? []
+  const completions = ops?.activity.completions ?? []
+
   return (
     <div className="stack">
-      <Cards data={data} hours={hours} />
+      <Cards data={data} ops={ops} hours={hours} />
+
+      {out && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>
+              <ListChecks size={18} />
+              集群产出与任务全景
+            </h2>
+            <div className="row">
+              {ops.runtime.uptime_seconds != null && (
+                <span className="tag">Host 已运行 {fmtDuration(ops.runtime.uptime_seconds)}</span>
+              )}
+              <a href="#tasks" className="detail-link">
+                管理任务与提案 <ChevronRight size={15} />
+              </a>
+            </div>
+          </div>
+          <div className="wb-strip numeric">
+            {[
+              ['总任务 / 活跃', `${fmt(out.tasks_total)} / ${fmt(out.tasks_active)}`],
+              ['已合并 / 失败', `${fmt(out.tasks_merged)} / ${fmt(out.tasks_failed)}`],
+              ['已暂停任务', fmt(out.paused_count)],
+              ['开放 / 租约节点', `${fmt(out.open_nodes)} / ${fmt(out.leased_nodes)}`],
+              ['待重拆 / 待审提案', `${fmt(out.needs_replan_nodes)} / ${fmt(out.pending_replan_proposals)}`],
+              ['已验证叶节点', fmt(out.verified_leaves)],
+              ['验证代码行数', short(out.verified_lines)],
+              ['有效拆解 / 交接', `${fmt(out.accepted_decompositions)} / ${fmt(out.assisted_handoffs)}`],
+            ].map(([label, val]) => (
+              <div className="wb-stat" key={label}>
+                <small>{label}</small>
+                <b>{val}</b>
+              </div>
+            ))}
+          </div>
+          {sched && (
+            <div className="wb-schedule">
+              <Radio size={15} color="#5556db" />
+              <strong>调度模式：{sched.mode ?? 'normal'}</strong>
+              <span className="tag">代次 #{sched.generation ?? '—'}</span>
+              {sched.task_id && <span className="tag ok">聚焦 {sched.task_id}</span>}
+              {sched.body && <span className="subtle">{sched.body}</span>}
+              <a href="#config">发布广播 / 调整调度</a>
+            </div>
+          )}
+        </section>
+      )}
+
       <div className="split">
         <Trend data={data} hours={hours} />
         <section className="panel pool">
@@ -260,7 +328,7 @@ export function Home({ data, hours }: Props) {
               验证资源池
             </h2>
             <a href="#fleet" className="detail-link">
-              详情 <ChevronRight size={15} />
+              节点明细 <ChevronRight size={15} />
             </a>
           </div>
           <Gauge m={m} />
@@ -280,8 +348,19 @@ export function Home({ data, hours }: Props) {
             <Server size={15} />
             在线验证节点<strong>{fmt(m.workers)}</strong>
           </div>
+          {perf && (perf.attempt_p95_ms != null || perf.rss_p95_mb != null) && (
+            <div className="pool-note">
+              <Timer size={15} />
+              编译耗时 P95 / 内存 P95
+              <strong>
+                {perf.attempt_p95_ms != null ? `${(perf.attempt_p95_ms / 1000).toFixed(1)}s` : '—'} /{' '}
+                {perf.rss_p95_mb != null ? `${(perf.rss_p95_mb / 1024).toFixed(1)}GB` : '—'}
+              </strong>
+            </div>
+          )}
         </section>
       </div>
+
       <div className="split">
         <Models data={data} small />
         <section className="panel events">
@@ -296,21 +375,26 @@ export function Home({ data, hours }: Props) {
           </div>
           <div className="health">
             <i className={active.every((s) => s.status === 'ok') ? 'led' : 'led warn'} />
-            数据源可用
+            核心数据源可用
             <strong>
               {active.filter((s) => s.status === 'ok').length} / {active.length}
             </strong>
           </div>
-          {alerts.slice(0, 5).map(({ code, severity }, i) => (
+          {alertRows.slice(0, 6).map(({ code, severity, message }, i) => (
             <div className="notice" key={code + i}>
               <TriangleAlert size={17} color={severity === 'bad' ? '#da435c' : '#cf8426'} />
               <div>
-                {alertLabel(code)}
+                <div className="wb-alert-msg">{message || alertLabel(code)}</div>
                 <small>{code}</small>
               </div>
+              {code === 'PENDING_REPLAN_PROPOSALS' && (
+                <a href="#tasks" className="detail-link" style={{ marginLeft: 'auto' }}>
+                  去审批
+                </a>
+              )}
             </div>
           ))}
-          {!alerts.length && (
+          {!alertRows.length && (
             <div className="empty">
               {services.some((s) => s.key === 'live' && s.status === 'ok')
                 ? '暂无集群告警'
@@ -319,6 +403,70 @@ export function Home({ data, hours }: Props) {
           )}
         </section>
       </div>
+
+      {(verifications.length > 0 || completions.length > 0) && (
+        <div className="grid-two">
+          <section className="panel">
+            <div className="panel-head">
+              <h2>
+                <Activity size={18} />
+                最近验证动态
+              </h2>
+              <span className="tag">{verifications.length} 条</span>
+            </div>
+            {verifications.length ? (
+              verifications.slice(0, 8).map((v, i) => (
+                <div className="wb-activity-item" key={(v.run_id ?? i) + '-' + i}>
+                  <div className="wb-activity-meta">
+                    <div>
+                      <code>{v.task_id ?? '—'}</code> · <code className="subtle">{v.node_id ?? '—'}</code>
+                    </div>
+                    {(v.lean_error_digest || v.verifiable_fact) && (
+                      <span className="wb-cell-sub">{v.lean_error_digest || v.verifiable_fact}</span>
+                    )}
+                  </div>
+                  <div className="wb-tags">
+                    {v.tier && <span className="tag">{v.tier}</span>}
+                    <span className={`tag ${v.ok ? 'ok' : 'bad'}`}>{v.ok ? '通过' : '拒绝'}</span>
+                    <small className="numeric">{v.duration_ms != null ? `${(v.duration_ms / 1000).toFixed(1)}s` : ''}</small>
+                  </div>
+                </div>
+              ))
+            ) : (
+              <div className="empty">暂无近期验证记录</div>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>
+                <CheckCheck size={18} />
+                最近完成节点
+              </h2>
+              <span className="tag">{completions.length} 条</span>
+            </div>
+            {completions.length ? (
+              completions.slice(0, 8).map((c, i) => (
+                <div className="wb-activity-item" key={(c.node_id ?? i) + '-' + i}>
+                  <div className="wb-activity-meta">
+                    <div>
+                      <code>{c.task_id ?? '—'}</code> · <code className="subtle">{c.node_id ?? '—'}</code>
+                    </div>
+                    <span className="wb-cell-sub">
+                      {c.model_id ?? '—'} {c.harness ? `· ${c.harness}` : ''} · {fmtTime(c.ended_at)}
+                    </span>
+                  </div>
+                  <span className={`tag ${c.outcome === 'VERIFIED' || c.outcome === 'ok' ? 'ok' : ''}`}>
+                    {c.outcome ?? '完成'}
+                  </span>
+                </div>
+              ))
+            ) : (
+              <div className="empty">暂无近期完成记录</div>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   )
 }
@@ -372,7 +520,7 @@ export function Usage({ data, hours }: Props) {
         </div>
         <p className="subtle">
           <Timer size={14} /> Token
-          为参与端自报值，仅作消耗分析。时间选择仅影响趋势和导出。缺报、超出安全精度或样本不足处留空。
+          为参与端自报值，历史早期记录不含输入/输出拆分故分项之和小于总量。时间选择影响趋势与 CSV 导出。
         </p>
       </section>
       <Trend data={data} hours={hours} />

@@ -5,6 +5,7 @@ import ipaddress
 import json
 import math
 import re
+from urllib.parse import quote
 
 import httpx
 
@@ -22,12 +23,34 @@ _LEGACY = {
     "reflux": "/api/goldbach/reflux-congestion",
     "breaker": "/api/goldbach/task-breaker",
 }
-_MAX_BYTES = 2 * 1024 * 1024
-_DEADLINE = 6.0
+_MAX_BYTES = 4 * 1024 * 1024
+_DEADLINE = 18.0
+_SEGMENT = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 
 
 class UpstreamError(RuntimeError):
     """Only carries a safe status code, never Host text or exception details."""
+
+
+class UpstreamAPIError(UpstreamError):
+    """Structured HTTP error for interactive operator actions (preserves 404/409)."""
+
+    def __init__(self, status: int, detail: str, code: str = ""):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+        self.detail = detail
+        self.code = code
+
+
+def _segment(value: str, label: str = "id") -> str:
+    if (
+        not isinstance(value, str)
+        or not _SEGMENT.fullmatch(value)
+        or ".." in value
+        or value in (".", "..")
+    ):
+        raise ValueError(f"invalid {label}")
+    return quote(value, safe="")
 
 
 def _origin(value: str) -> httpx.URL:
@@ -124,6 +147,21 @@ async def _request(
         raise UpstreamError("invalid_response") from None
 
 
+def _safe_error_detail(body, token: str, status: int) -> tuple[str, str]:
+    code = ""
+    detail = f"Host 返回 HTTP {status}"
+    if isinstance(body, dict):
+        raw_code = body.get("error")
+        if isinstance(raw_code, str) and token not in raw_code:
+            code = raw_code[:64]
+        for key in ("detail", "message", "error"):
+            val = body.get(key)
+            if isinstance(val, str) and val.strip() and token not in val:
+                detail = val.strip()[:240]
+                break
+    return code, detail
+
+
 class Upstream:
     def __init__(self, base_url: str, token: str, *, legacy: bool = False):
         self._url = _origin(base_url)
@@ -140,10 +178,40 @@ class Upstream:
                 "Accept": "application/json",
                 "Accept-Encoding": "identity",
             },
-            timeout=httpx.Timeout(5.0, connect=2.0),
+            timeout=httpx.Timeout(15.0, connect=3.0),
             follow_redirects=False,
             trust_env=False,
         )
+
+    async def _call(
+        self, method: str, path: str, payload: dict | None = None
+    ) -> dict | list:
+        try:
+            async with self._client() as client:
+                async with asyncio.timeout(_DEADLINE):
+                    async with client.stream(method, path, json=payload) as response:
+                        if 200 <= response.status_code < 300:
+                            data = await _decode(response)
+                            if _echoes_token(data, self._token):
+                                raise UpstreamAPIError(502, "上游响应包含异常凭据")
+                            return data
+                        err_body = None
+                        try:
+                            err_body = await _decode(response)
+                        except (ValueError, RecursionError, UpstreamError):
+                            err_body = None
+                        code, detail = _safe_error_detail(
+                            err_body, self._token, response.status_code
+                        )
+                        raise UpstreamAPIError(response.status_code, detail, code)
+        except UpstreamAPIError:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise UpstreamAPIError(504, "Host 请求超时，请刷新核对实际状态") from None
+        except (httpx.HTTPError, httpx.InvalidURL, OSError):
+            raise UpstreamAPIError(502, "无法连接 ProofMesh Host") from None
+        except (ValueError, RecursionError, UpstreamError):
+            raise UpstreamAPIError(502, "Host 响应格式异常") from None
 
     async def fetch(self) -> dict:
         data = dict.fromkeys(_READS | _LEGACY)
@@ -178,3 +246,86 @@ class Upstream:
         ):
             raise UpstreamError("invalid_response")
         return result["enabled"]
+
+    # --- Interactive Admin Operations (ProofMesh v4.4+) ---
+
+    async def get_tasks(self) -> list:
+        res = await self._call("GET", "/api/tasks")
+        return res if isinstance(res, list) else []
+
+    async def update_task_policy(self, task_id: str, payload: dict) -> dict:
+        tid = _segment(task_id, "task_id")
+        res = await self._call("POST", f"/api/tasks/{tid}/policy", payload)
+        return res if isinstance(res, dict) else {}
+
+    async def get_task_proposals(self, task_id: str, status: str | None = None) -> dict:
+        tid = _segment(task_id, "task_id")
+        qs = f"?status={quote(status, safe='')}" if status else ""
+        res = await self._call("GET", f"/api/tasks/{tid}/proposals{qs}")
+        return res if isinstance(res, dict) else {"proposals": []}
+
+    async def review_proposal(
+        self, task_id: str, proposal_id: str, payload: dict
+    ) -> dict:
+        tid = _segment(task_id, "task_id")
+        pid = _segment(proposal_id, "proposal_id")
+        res = await self._call(
+            "POST", f"/api/tasks/{tid}/proposals/{pid}/review", payload
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def get_tokens(self) -> list:
+        res = await self._call("GET", "/api/admin/tokens")
+        return res if isinstance(res, list) else []
+
+    async def set_token_trust(self, token_id: str, trusted: bool) -> dict:
+        tid = _segment(token_id, "token_id")
+        res = await self._call(
+            "POST", f"/api/admin/tokens/{tid}/trust", {"trusted": trusted}
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def revoke_token(self, token_id: str) -> dict:
+        tid = _segment(token_id, "token_id")
+        res = await self._call("POST", f"/api/admin/tokens/{tid}/revoke", {})
+        return res if isinstance(res, dict) else {}
+
+    async def get_site_notices(self) -> dict:
+        res = await self._call("GET", "/api/site-notices")
+        return res if isinstance(res, dict) else {"notices": []}
+
+    async def publish_notice(self, payload: dict) -> dict:
+        res = await self._call("POST", "/api/admin/notices", payload)
+        return res if isinstance(res, dict) else {}
+
+    async def revoke_notice(self, notice_id: int) -> dict:
+        res = await self._call(
+            "POST", "/api/admin/notices/revoke", {"notice_id": notice_id}
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def get_settings(self) -> dict:
+        res = await self._call("GET", "/api/admin/settings")
+        return res if isinstance(res, dict) else {}
+
+    async def update_setting(self, payload: dict) -> dict:
+        res = await self._call("POST", "/api/admin/settings", payload)
+        return res if isinstance(res, dict) else {}
+
+    async def reload_model_tiers(self) -> dict:
+        res = await self._call("POST", "/api/admin/model-tiers/reload", {})
+        return res if isinstance(res, dict) else {}
+
+    async def github_admin(self, payload: dict) -> dict:
+        res = await self._call("POST", "/api/admin/github", payload)
+        return res if isinstance(res, dict) else {}
+
+    async def get_admin_node(self, node_id: str) -> dict:
+        nid = _segment(node_id, "node_id")
+        res = await self._call("GET", f"/api/admin/nodes/{nid}")
+        return res if isinstance(res, dict) else {}
+
+    async def correct_contributor(self, node_id: str, payload: dict) -> dict:
+        nid = _segment(node_id, "node_id")
+        res = await self._call("POST", f"/api/admin/nodes/{nid}/contributor", payload)
+        return res if isinstance(res, dict) else {}
