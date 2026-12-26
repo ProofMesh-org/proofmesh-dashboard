@@ -282,3 +282,87 @@ export type AdminNodeDetail = {
     reason: string
   }[]
 }
+
+export type HostProbeWindow = '15m' | '1h' | '6h' | '24h' | '168h'
+
+export type HostProbeData = {
+  at: number
+  window: HostProbeWindow
+  window_seconds: number
+  observed_seconds: number
+  samples: number
+  available: boolean
+  host: {
+    hostname: string | null
+    os: string | null
+    uptime_seconds: number | null
+    interface: string | null
+  }
+  probes: {
+    cpu: {
+      used_pct: number | null
+      cores: number
+      load1: number | null
+      load5: number | null
+      load15: number | null
+    } | null
+    memory: {
+      total_bytes: number
+      used_bytes: number
+      available_bytes: number
+      used_pct: number
+      swap_total_bytes: number
+      swap_used_bytes: number
+    } | null
+    disk: {
+      mount: string
+      total_bytes: number
+      used_bytes: number
+      free_bytes: number
+      used_pct: number
+    } | null
+  }
+  traffic_billing: {
+    window_tx_bytes: number
+    window_rx_bytes: number
+    window_tx_mib: number
+    window_rx_mib: number
+    window_tx_gib: number
+    window_rx_gib: number
+    total_tx_bytes: number | null
+    total_rx_bytes: number | null
+    tx_gib_per_hour: number
+    projected_gib_per_day: number
+    projected_gib_per_month: number
+    unit_price_cny_per_gib: number
+    window_cost_cny: number
+    projected_month_cost_cny: number
+  }
+  bandwidth_billing: {
+    current_tx_mbps: number
+    current_rx_mbps: number
+    avg_tx_mbps: number
+    avg_rx_mbps: number
+    p95_tx_mbps: number
+    peak_tx_mbps: number
+    peak_rx_mbps: number
+    recommended_mbps: number
+    p95_recommended_mbps: number
+    tier1_cny_per_mbps: number
+    tier2_cny_per_mbps: number
+    peak_month_cost_cny: number
+    p95_month_cost_cny: number
+  }
+  recommendation: {
+    mode: 'traffic' | 'bandwidth'
+    monthly_savings_cny: number
+  }
+  series: {
+    at: number
+    cpu_pct: number | null
+    mem_pct: number | null
+    disk_pct: number | null
+    tx_mbps: number | null
+    rx_mbps: number | null
+  }[]
+}

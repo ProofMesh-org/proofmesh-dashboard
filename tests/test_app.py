@@ -353,3 +353,32 @@ class AppTests(unittest.TestCase):
         )
         self.assertIsNone(data["snapshot"]["maintenance"])
         self.assertTrue(all(v is None for v in data["snapshot"]["metrics"].values()))
+
+    def test_host_probe_endpoint_auth_demo_and_validation(self):
+        # Live mode requires authentication and validates window query.
+        self.start()
+        self.assertEqual(self.client.get("/api/ops/host-probe").status_code, 401)
+        self.login()
+        self.assertEqual(
+            self.client.get("/api/ops/host-probe", params={"window": "bad"}).status_code,
+            422,
+        )
+        res = self.client.get("/api/ops/host-probe", params={"window": "1h"})
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(body["window"], "1h")
+        self.assertIn("probes", body)
+        self.assertIn("traffic_billing", body)
+        self.assertIn("bandwidth_billing", body)
+        self.assertIn("recommendation", body)
+
+        # Demo mode populates synthetic CPU/memory/disk and billing time-series.
+        self.start({"PM_CONSOLE_ORIGIN": ORIGIN})
+        self.client.get("/api/session")
+        demo_res = self.client.get("/api/ops/host-probe", params={"window": "24h"})
+        self.assertEqual(demo_res.status_code, 200, demo_res.text)
+        demo_body = demo_res.json()
+        self.assertTrue(demo_body["available"])
+        self.assertGreater(len(demo_body["series"]), 10)
+        self.assertGreater(demo_body["traffic_billing"]["window_tx_bytes"], 0)
+        self.assertGreater(demo_body["bandwidth_billing"]["peak_tx_mbps"], 0)
