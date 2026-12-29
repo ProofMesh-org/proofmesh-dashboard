@@ -8,6 +8,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Coins,
   FileClock,
   KeyRound,
   LayoutGrid,
@@ -26,12 +27,14 @@ import { api, errorMessage, Failure } from './api'
 import { Home, Usage } from './Overview'
 import { AuditLog, Fleet, Tools } from './Operations'
 import { AccessPage, AttributionPage, ConfigPage, TasksPage } from './Workbench'
+import { PointsPage } from './Points'
 import type { OpsSummary, Overview, Session } from './types'
 
 const pages = [
   ['home', '运行概览', LayoutGrid, '监控中心'],
   ['usage', '消费分析', ChartNoAxesCombined, null],
   ['fleet', '验证池', Boxes, null],
+  ['points', '积分池与激励实验', Coins, null],
   ['tasks', '任务与提案', ListChecks, '运维操作'],
   ['config', '公告与设置', Megaphone, null],
   ['access', '成员与令牌', KeyRound, null],
@@ -388,11 +391,12 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
               {id !== 'tools' && <a href="#tools">查看运维</a>}
             </div>
           )}
-          {!result && !error && (
+          {id !== 'points' && !result && !error && (
             <div role="status" className="empty panel">
               正在读取指标…
             </div>
           )}
+          {id === 'points' && <PointsPage session={session} onAuthLost={exit} />}
           {result && (
             <>
               {id === 'home' && <Home {...result} />}

@@ -121,3 +121,61 @@ for (const width of [1440, 390, 320]) {
     assert.deepEqual(errors, [])
   })
 }
+
+test('Points console renders live data and switches Host with the observed version', async (t) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  t.after(() => page.close())
+  page.setDefaultTimeout(5000)
+  await page.route('**/api/session', async (route) => route.fulfill({
+    response: await route.fetch(),
+    json: { authenticated: true, mode: 'live', writable: true, csrf: 'fixture-csrf' },
+  }))
+  const at = new Date(Date.now() - 3_600_000).toISOString()
+  let scoringMode = 'legacy'
+  let submitted
+  let ledgerWindow
+  await page.route('**/api/ops/points/**', async (route) => {
+    const url = new URL(route.request().url())
+    const path = url.pathname.slice('/api/ops/points/'.length)
+    if (path === 'scoring-mode') {
+      if (route.request().method() === 'POST') {
+        submitted = route.request().postDataJSON()
+        assert.equal(route.request().headers()['x-csrf-token'], 'fixture-csrf')
+        scoringMode = submitted.scoring_mode
+      }
+      await route.fulfill({ json: {
+        scoring_mode: scoringMode, scoring_mode_version: 3, points_service_configured: true,
+      } })
+    } else if (path === 'pools') {
+      await route.fulfill({ json: { pools: ['solve_pool', 'compute_pool', 'experiment_pool'].map((pool_id) => ({
+        pool_id, available_balance: 120, max_capacity: 200, reserve_balance: 30, refill_per_hour: 4,
+        thermostat_coeff: 1, active_quote_exposure: 20, last_refilled_at: at,
+      })) } })
+    } else if (path.endsWith('/ledger')) {
+      ledgerWindow = url.searchParams.get('hours')
+      await route.fulfill({ json: { history: [{ created_at: at, balance_after: 120 }], entries: [{
+        entry_id: 1, delta: -6, balance_after: 120, reason_kind: 'proof', policy_id: 'legacy_v1',
+        created_at: at, member_login: 'solver', target_key: 'node:task:root',
+      }] } })
+    } else {
+      await route.fulfill({ json: {
+        active_mode: 'legacy_v1', policy_epoch: '1', shadow_policies: ['boost_dynamic_v1'],
+        cohorts: [], task_slices: [], series: [{ policy: 'actual', points: [{ timestamp: at, cumulative_score: 6 }] }],
+      } })
+    }
+  })
+  await page.goto(base + '/#points')
+  await page.getByRole('heading', { name: '积分池与激励实验', level: 1 }).waitFor()
+  await page.getByRole('progressbar', { name: '解题攻坚池水位' }).waitFor()
+  await page.getByRole('img', { name: '各策略累计发放积分' }).waitFor()
+  await page.getByRole('cell', { name: 'node:task:root' }).waitFor()
+  const ledgerRead = page.waitForResponse((response) => response.url().includes('/ledger?hours=168'))
+  await page.getByLabel('查询时间范围').selectOption('168')
+  await ledgerRead
+  assert.equal(ledgerWindow, '168')
+  page.once('dialog', (dialog) => dialog.accept())
+  await page.getByRole('button', { name: '切换至 microservice' }).click()
+  await page.getByRole('button', { name: '切换至 legacy' }).waitFor()
+  assert.deepEqual(submitted, { scoring_mode: 'microservice', expected: 3 })
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+})

@@ -1,0 +1,34 @@
+.points-page h2,
+.points-page p { margin: 0; }
+.points-body { padding: 16px; }
+.points-body > * + * { margin-top: 12px; }
+.points-body > p + p { margin-top: 8px; }
+.points-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 14px;
+}
+.points-inline { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.points-inline > label { display: flex; gap: 6px; align-items: center; }
+.points-metrics { display: grid; gap: 6px; margin-bottom: 0; }
+.points-metrics div, .points-dates { display: flex; justify-content: space-between; gap: 8px; }
+.points-metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
+.points-muted, .points-metrics dt, .points-dates { color: var(--muted); }
+.points-body .points-balance { margin-top: 10px; font-size: 1.4rem; font-weight: 650; }
+.points-balance small { color: var(--muted); font-size: .75em; font-weight: 400; }
+.points-body progress { width: 100%; accent-color: var(--accent); }
+.points-chart { margin: 0; }
+.points-chart svg { display: block; width: 100%; max-height: 220px; }
+.points-chart svg text { fill: var(--muted); font-size: 10px; }
+.points-legend { display: flex; flex-wrap: wrap; padding: 0; gap: 12px; list-style: none; }
+.points-legend span { display: inline-block; width: 11px; height: 3px; margin-right: 5px; vertical-align: middle; }
+.points-table { overflow-x: auto; }
+.points-table table { width: 100%; border-collapse: collapse; }
+.points-table td, .points-table th { padding: 8px; border-bottom: 1px solid var(--line); text-align: left; }
+.points-credit { color: var(--good); }
+.points-debit { color: var(--bad); }
+.points-control { padding-top: 14px; border-top: 1px solid var(--line); }
+.points-control fieldset { min-width: 0; border: 0; padding: 0; }
+.points-control legend { margin-bottom: 10px; font-weight: 650; }
+.points-control input[type="number"] { width: 120px; }
+.points-control button { width: fit-content; }
