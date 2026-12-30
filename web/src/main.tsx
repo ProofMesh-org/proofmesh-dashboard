@@ -23,12 +23,14 @@ import {
   X,
 } from 'lucide-react'
 import './style.css'
-import { api, errorMessage, Failure } from './api'
+import { api, errorMessage, Failure, fmtTime } from './api'
+import { freshness, measurement, menuTarget, sourceHealth } from './monitor'
+import { useMonitor } from './useMonitor'
 import { Home, Usage } from './Overview'
-import { AuditLog, Fleet, Tools } from './Operations'
+import { AuditLog, Fleet, serviceNames, serviceStates, Tools } from './Operations'
 import { AccessPage, AttributionPage, ConfigPage, TasksPage } from './Workbench'
 import { PointsPage } from './Points'
-import type { OpsSummary, Overview, Session } from './types'
+import type { Session } from './types'
 
 const pages = [
   ['home', '运行概览', LayoutGrid, '监控中心'],
@@ -163,84 +165,83 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
   const [page, setPage] = useState(current),
     [hours, setHours] = useState(24),
     [menu, open] = useState(false)
-  const [result, setResult] = useState<{ data: Overview; ops?: OpsSummary; hours: number }>()
+  const { result, summary, overviewError, summaryError, busy, now, load } = useMonitor(hours, exit)
   const [error, setError] = useState(''),
-    [busy, setBusy] = useState(false),
     [success, setSuccess] = useState('')
   const [change, showChange] = useState<boolean | null>(null),
     [sending, setSending] = useState(false)
-  const seq = useRef(0)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const opener = useRef<HTMLButtonElement>(null)
+  const navigation = useRef<HTMLElement>(null)
   const [id, label] = page
   const demo = session.mode === 'demo'
   const data = result?.data
-  const ops = result?.ops
+  const ops = summary?.data
   const snap = data?.snapshot
   const chart = id === 'home' || id === 'usage'
+  const detail = ['points', 'tasks', 'access', 'config', 'attribution'].includes(id)
+  const rangeChanged = chart && result && result.hours !== hours
+  const health = snap && sourceHealth(snap.services)
+  const stale = snap && freshness(snap.at, now)
+  const pendingProposals = measurement(ops?.outcomes.pending_replan_proposals)
+  const alertCount = ops?.alerts.length || snap?.alerts.length
+
+  function closeMenu() {
+    open(false)
+    requestAnimationFrame(() => opener.current?.focus())
+  }
 
   useEffect(() => {
     function navigate() {
       setPage(current())
       open(false)
+      showChange(null)
       window.scrollTo(0, 0)
-      setSuccess('')
-    }
-    function escape(e: KeyboardEvent) {
-      if (e.key === 'Escape') open(false)
+      requestAnimationFrame(() => heading.current?.focus({ preventScroll: true }))
     }
     window.addEventListener('hashchange', navigate)
-    window.addEventListener('keydown', escape)
-    return () => {
-      window.removeEventListener('hashchange', navigate)
-      window.removeEventListener('keydown', escape)
-    }
+    return () => window.removeEventListener('hashchange', navigate)
   }, [])
 
   useEffect(() => {
     document.title = label + ' · ProofMesh'
   }, [label])
 
+  useEffect(() => {
+    if (!menu) return
+    const narrow = window.matchMedia('(max-width: 1120px)')
+    const resize = () => {
+      if (!narrow.matches) open(false)
+    }
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeMenu()
+    }
+    navigation.current?.querySelector<HTMLAnchorElement>('[aria-current]')?.focus()
+    narrow.addEventListener('change', resize)
+    window.addEventListener('keydown', escape)
+    return () => {
+      narrow.removeEventListener('change', resize)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [menu])
+
   function failed(e: unknown) {
     if (e instanceof Failure && e.status === 401) {
       exit()
       return
     }
+    if (menu) closeMenu()
     setError(errorMessage(e))
   }
 
-  async function load(force = false) {
-    const number = ++seq.current
-    setBusy(true)
-    try {
-      const [ov, summary] = await Promise.all([
-        api<Overview>('overview?hours=' + hours + (force ? '&refresh=true' : '')),
-        api<OpsSummary>('ops/summary').catch(() => undefined),
-      ])
-      if (number === seq.current) {
-        setResult({ data: ov, ops: summary, hours })
-        setError('')
-      }
-    } catch (e) {
-      if (number === seq.current) failed(e)
-    } finally {
-      if (number === seq.current) setBusy(false)
-    }
-  }
-
-  useEffect(() => {
-    void load()
-    const tick = () => {
-      if (!document.hidden) void load()
-    }
-    const timer = setInterval(tick, 30000)
-    document.addEventListener('visibilitychange', tick)
-    return () => {
-      seq.current++
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', tick)
-    }
-  }, [hours])
-
   async function send(confirmation: string) {
+    if (sending || change === null) return
+    if (snap?.maintenance !== !change || overviewError || freshness(snap.at, Date.now())) {
+      showChange(null)
+      setSuccess('')
+      setError('维护状态已变化或快照已过期。请刷新后重新确认。')
+      return
+    }
     setSending(true)
     setSuccess('')
     setError('')
@@ -250,34 +251,59 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
         { enabled: change, expected: !change, confirmation },
         session.csrf,
       )
-      setSuccess((demo ? '模拟' : '') + '维护模式已' + (response.enabled ? '开启' : '关闭'))
+      if (response.enabled !== change) throw new Failure('维护回执与目标状态不一致')
+      setSuccess(fmtTime(Date.now() / 1000) + ' · ' + (demo ? '模拟' : '') + '维护操作回执 · 已' +
+        (response.enabled ? '开启' : '关闭'))
       await load(true)
     } catch (e) {
+      if (e instanceof Failure && e.status === 401) return exit()
+      setError(
+        e instanceof Failure && e.status >= 400 && e.status < 500
+          ? e.message
+          : errorMessage(e) + '。维护结果待核对，请查阅当前状态与操作记录，勿重复提交。',
+      )
       await load(true)
-      failed(e)
     } finally {
       showChange(null)
       setSending(false)
     }
   }
 
-  const unavailable = snap?.services.filter((s) => s.status !== 'retired' && s.status !== 'ok').length ?? 0
-  const pendingProposals = ops?.outcomes.pending_replan_proposals ?? 0
-
   return (
     <div className={'layout' + (menu ? ' mobile-open' : '')}>
-      {menu && <button className="scrim" aria-label="收起菜单" onClick={() => open(false)} />}
+      <button className="skip-content" hidden={menu} onClick={() => heading.current?.focus()}>跳至主要内容</button>
+      {menu && <button className="scrim" tabIndex={-1} aria-label="收起菜单" onClick={closeMenu} />}
       <aside className="sidebar" id="navigation">
         <Brand />
-        <nav aria-label="主菜单">
+        {menu && <button className="close-menu" aria-label="关闭菜单" onClick={closeMenu}><X size={18} /></button>}
+        <nav
+          ref={navigation}
+          aria-label="主菜单"
+          onKeyDown={(event) => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+            const links = Array.from(event.currentTarget.querySelectorAll('a'))
+            const target = menuTarget(event.key, links.indexOf(event.target as HTMLAnchorElement), links.length)
+            if (target == null) return
+            event.preventDefault()
+            links[target].focus()
+          }}
+        >
           {pages.map(([p, name, Icon, section]) => (
             <div key={p}>
               {section && <small>{section}</small>}
-              <a href={'#' + p} onClick={() => open(false)} aria-current={p === id ? 'page' : undefined}>
+              <a
+                href={'#' + p}
+                onClick={(event) => {
+                  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+                  open(false)
+                  if (p === id) requestAnimationFrame(() => heading.current?.focus())
+                }}
+                aria-current={p === id ? 'page' : undefined}
+              >
                 <Icon size={18} />
                 <span>{name}</span>
-                {p === 'tasks' && pendingProposals > 0 && <em>{pendingProposals}</em>}
-                {p === 'tools' && !!snap?.alerts.length && <em>{snap.alerts.length}</em>}
+                {p === 'tasks' && !!pendingProposals && <em aria-label={pendingProposals + ' 条待审提案'}>{pendingProposals}</em>}
+                {p === 'tools' && !!alertCount && <em aria-label={alertCount + ' 条告警'}>{alertCount}</em>}
               </a>
             </div>
           ))}
@@ -291,7 +317,7 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
           </div>
           <div className="identity">
             <ShieldCheck size={19} />
-            {demo ? '演示会话' : session.writable ? '操作员（可写）' : '只读会话'}
+            {demo ? '仅可演练维护' : session.writable && session.csrf ? '操作员 · Host 复核权限' : '只读会话'}
             {!demo && (
               <button
                 aria-label="退出登录"
@@ -311,9 +337,10 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
           </div>
         </div>
       </aside>
-      <div className="content">
+      <div className="content" inert={menu}>
         <header className="topbar">
           <button
+            ref={opener}
             className="menu btn"
             aria-label="打开菜单"
             aria-expanded={menu}
@@ -330,27 +357,23 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
             <i className="led" />
             {demo ? '演示环境' : '在线环境'}
           </span>
-          <span className="updated">
-            {snap
-              ? '更新于 ' + new Date(snap.at * 1000).toLocaleTimeString('zh-CN', { hour12: false })
-              : '正在连接'}
+          <span className="updated numeric" aria-busy={busy}>
+            <span>快照采样 {snap ? fmtTime(snap.at) : overviewError ? '失败' : '读取中'}</span>
+            <span>摘要读取 {summary ? fmtTime(summary.readAt) : summaryError ? '失败' : overviewError ? '—' : '读取中'}</span>
           </span>
           <button
             className="btn refresh"
             aria-label="刷新数据"
-            title="刷新数据 · 每 30 秒自动更新"
+            title="刷新概览快照与运维摘要，每 30 秒自动读取。详情需在页内刷新。"
             disabled={busy}
-            onClick={() => {
-              setSuccess('')
-              void load(true)
-            }}
+            onClick={() => void load(true)}
           >
             <RefreshCw size={16} className={busy ? 'rotate' : ''} />
           </button>
         </header>
         <main>
           <div className="heading">
-            <h1>{label}</h1>
+            <h1 ref={heading} tabIndex={-1}>{label}</h1>
             {chart && (
               <div className="ranges" role="group" aria-label="趋势范围">
                 {[1, 6, 24, 168].map((v) => (
@@ -361,18 +384,47 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
               </div>
             )}
           </div>
+          {health && snap && (
+            <div className="monitor-strip" aria-label="值班摘要" role="group">
+              <a href="#tools">
+                <i className={health.healthy ? 'led' : 'led warn'} />
+                数据源可用 <strong>{health.label}</strong>
+              </a>
+              <a href="#fleet">验证排队 <strong>{measurement(snap.metrics.queued) ?? '—'}</strong></a>
+              <a href="#tasks">待审提案 <strong>{pendingProposals ?? '—'}</strong></a>
+              <a href="#tools">
+                {snap.maintenance == null ? '维护状态未知' : snap.maintenance ? '维护中' : '维护已关闭'}
+              </a>
+              {detail && <span>顶部只刷新快照和摘要，详情请在本页重新读取。</span>}
+            </div>
+          )}
+          {(overviewError || summaryError || stale) && (
+            <div role="alert" className="banner">
+              <CircleAlert size={17} />
+              <div>
+                {overviewError && (
+                  <p>概览读取失败，{overviewError}。{data && '正在显示上次成功读取的快照。'}</p>
+                )}
+                {summaryError && (
+                  <p>运维摘要读取失败，{summaryError}。暂时无法确认待审提案和节点明细。</p>
+                )}
+                {stale && <p>{stale}。</p>}
+              </div>
+              <button disabled={busy} onClick={() => void load(true)}>重试读取</button>
+            </div>
+          )}
+          {rangeChanged && (
+            <div role="status" className="banner">
+              {busy ? '正在切换时段' : '未能切换时段'}，当前趋势仍为
+              {result.hours === 168 ? '7 天' : result.hours + ' 小时'}。
+              {!busy && <button onClick={() => setHours(result.hours)}>返回此时段</button>}
+            </div>
+          )}
           {error && (
             <div role="alert" className="banner">
               <CircleAlert size={17} />
               {error}
-              {data ? '，当前为上次成功读取的快照' : ''}
-              <button onClick={() => void load(true)}>重试</button>
-            </div>
-          )}
-          {!error && snap && Date.now() / 1000 - snap.at > 90 && (
-            <div role="alert" className="banner">
-              <CircleAlert size={17} />
-              快照已超过 90 秒，请刷新并检查采集服务。
+              <button aria-label="关闭操作提示" onClick={() => setError('')}><X size={16} /></button>
             </div>
           )}
           {success && (
@@ -384,14 +436,24 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
               </button>
             </div>
           )}
-          {(snap?.maintenance || unavailable > 0) && (
-            <div className="banner">
+          {snap && health && (snap.maintenance || health.failed.length > 0) && (
+            <div className="banner" role="status">
               <CircleAlert size={17} />
-              {snap?.maintenance ? '维护模式已开启' : unavailable + ' 个数据源未能读取'}
+              <div>
+                {snap.maintenance && <p>维护模式已开启，部分服务暂停。</p>}
+                {health.failed.length > 0 && (
+                  <p>
+                    {health.failed.length} 个数据源未能读取，
+                    {health.failed.map(({ key, status }) =>
+                      (serviceNames.get(key) ?? key) + '（' + (serviceStates.get(status) ?? status) + '）',
+                    ).join('、')}。缺测项显示为 —。
+                  </p>
+                )}
+              </div>
               {id !== 'tools' && <a href="#tools">查看运维</a>}
             </div>
           )}
-          {id !== 'points' && !result && !error && (
+          {id !== 'points' && !result && !overviewError && (
             <div role="status" className="empty panel">
               正在读取指标…
             </div>
@@ -399,9 +461,9 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
           {id === 'points' && <PointsPage session={session} onAuthLost={exit} />}
           {result && (
             <>
-              {id === 'home' && <Home {...result} />}
-              {id === 'usage' && <Usage {...result} />}
-              {id === 'fleet' && <Fleet data={result.data} ops={result.ops} />}
+              {id === 'home' && <Home {...result} ops={ops} />}
+              {id === 'usage' && <Usage {...result} allowExport={!rangeChanged} />}
+              {id === 'fleet' && <Fleet data={result.data} ops={ops} demo={demo} />}
               {id === 'tasks' && (
                 <TasksPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
               )}
@@ -415,14 +477,22 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
                 <AttributionPage session={session} onAuthLost={exit} onRefreshAll={() => void load(true)} />
               )}
               {id === 'tools' && (
-                <Tools data={result.data} ops={result.ops} session={session} onChange={showChange} />
+                <Tools
+                  data={result.data}
+                  ops={ops}
+                  session={session}
+                  onChange={showChange}
+                  maintenanceBlocked={
+                    sending ? '正在核对维护操作回执。' : overviewError ? '快照读取失败，请刷新后核对维护状态。' : stale
+                  }
+                />
               )}
               {id === 'audit' && <AuditLog data={result.data} />}
             </>
           )}
           <footer>
             {demo ? '演示数据 · 未连接线上服务' : '数据来自已配置的 ProofMesh Host'}
-            <span>30 秒自动刷新</span>
+            <span>快照和摘要每 30 秒刷新 · 时间按本机时区显示</span>
           </footer>
         </main>
       </div>

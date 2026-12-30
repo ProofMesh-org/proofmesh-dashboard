@@ -17,19 +17,28 @@ import {
   Timer,
   TriangleAlert,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { fmtDuration, fmtTime } from './api'
+import { measurement, percentage, sampleCsv, sourceHealth } from './monitor'
 import { alertLabel } from './Operations'
 import type { Metrics, OpsSummary, Overview, Sample } from './types'
 import { Trend } from './Trend'
 import { increments, curves, type Counter } from './series'
 
 type Value = number | null
-const fmt = (v: Value) => (v == null ? '—' : v.toLocaleString('zh-CN', { maximumFractionDigits: 1 }))
-const ratio = (n: Value, d: Value) => (n == null || !d ? null : (100 * n) / d)
-const pct = (v: Value) => (v == null ? '—' : v.toFixed(1) + '%')
+const number = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 })
+function fmt(value: Value, fractional = false) {
+  const v = measurement(value, fractional)
+  return v == null ? '—' : v > 0 && v < 0.001 ? '<0.001' : number.format(v)
+}
+function scaled(value: Value, divisor: number, suffix: string) {
+  const measured = measurement(value, true)
+  return measured == null ? '—' : fmt(measured / divisor, true) + suffix
+}
+const pct = (v: Value) => (v == null ? '—' : v > 0 && v < 0.05 ? '<0.1%' : v.toFixed(1) + '%')
 const unit = (v: Value) => (v == null ? '' : v >= 1e9 ? 'B' : v >= 1e6 ? 'M' : v >= 1e4 ? 'K' : '')
-function short(v: Value) {
+function short(value: Value) {
+  const v = measurement(value)
   const u = unit(v)
   return v == null ? '—' : u ? (v / { B: 1e9, M: 1e6, K: 1e3 }[u]).toFixed(2) + u : fmt(v)
 }
@@ -67,8 +76,8 @@ function Spark({ values }: { values: Value[] }) {
 }
 function Cards({ data, ops, hours }: { data: Overview; ops?: OpsSummary; hours: number }) {
   const m = data.snapshot.metrics
-  const d = delta(data, hours, 'tokens'),
-    runs = delta(data, hours, 'attempts')
+  const d = useMemo(() => delta(data, hours, 'tokens'), [data, hours])
+  const runs = useMemo(() => delta(data, hours, 'attempts'), [data, hours])
   const roles = ops?.roles
   const out = ops?.outcomes
   const roleDetail =
@@ -91,7 +100,7 @@ function Cards({ data, ops, hours }: { data: Overview; ops?: OpsSummary; hours: 
       name: '累计核验',
       value: fmt(m.attempts),
       icon: CheckCheck,
-      detail: '通过率 ' + pct(ratio(m.passed, m.attempts)),
+      detail: '通过率 ' + pct(percentage(m.passed, m.attempts)),
       points: runs.points.map((x) => x.value),
     },
     {
@@ -99,17 +108,17 @@ function Cards({ data, ops, hours }: { data: Overview; ops?: OpsSummary; hours: 
       value: fmt(m.online),
       icon: Network,
       detail: roleDetail,
-      points: data.history.map((p) => p.online),
+      points: data.history.map((p) => measurement(p.online)),
     },
     {
-      name: '活跃任务 / 待审批',
+      name: '活跃任务',
       value: fmt(out?.tasks_active ?? m.active_tasks),
       icon: ListChecks,
       detail:
         out?.pending_replan_proposals != null
           ? `待审提案 ${fmt(out.pending_replan_proposals)} · 已验证叶 ${fmt(out.verified_leaves ?? m.verified)}`
           : '已验证叶节点 ' + fmt(m.verified),
-      points: data.history.map((p) => p.active_tasks),
+      points: data.history.map((p) => measurement(p.active_tasks)),
     },
   ]
   return (
@@ -122,16 +131,18 @@ function Cards({ data, ops, hours }: { data: Overview; ops?: OpsSummary; hours: 
             </span>
             {name}
           </h3>
-          <b title={hint}>{value}</b>
+          <div className="kpi-value">
+            <b title={hint}>{value}</b>
+            <Spark values={points.slice(-36)} />
+          </div>
           <small>{detail}</small>
-          <Spark values={points.slice(-36)} />
         </section>
       ))}
     </div>
   )
 }
 function Gauge({ m }: { m: Metrics }) {
-  const r = ratio(m.busy, m.slots)
+  const r = percentage(m.busy, m.slots)
   const n = 60
   return (
     <div className="meter">
@@ -166,16 +177,19 @@ function Gauge({ m }: { m: Metrics }) {
 function Models({ data, small = false }: { data: Overview; small?: boolean }) {
   const [search, setSearch] = useState('')
   const [sort, changeSort] = useState<'tokens' | 'verified' | 'sessions'>('tokens')
-  const rows = data.snapshot.models
-    .filter((row) => row.name.toLowerCase().includes(search.trim().toLowerCase()))
-    .sort((a, b) => (b[sort] ?? -1) - (a[sort] ?? -1))
+  const [limit, setLimit] = useState(50)
+  const models = data.snapshot.models
+  const query = search.trim().toLowerCase()
+  const rows = useMemo(() => models
+    .filter((row) => row.name.toLowerCase().includes(query))
+    .sort((a, b) => (measurement(b[sort]) ?? -1) - (measurement(a[sort]) ?? -1)), [models, query, sort])
   const total = data.snapshot.metrics.tokens
   return (
     <section className="panel models">
       <div className="panel-head">
         <h2>
           <Boxes size={18} />
-          模型消耗
+          模型用量
         </h2>
         {small ? (
           <a href="#usage" className="detail-link">
@@ -189,13 +203,16 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
               placeholder="搜索模型"
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value)
+                setLimit(50)
+              }}
             />
           </label>
         )}
       </div>
-      <div className="table-scroll">
-        <table className="data-table">
+      <div className="table-scroll" role="region" aria-label="模型用量，可横向滚动" tabIndex={0}>
+        <table className="data-table" aria-label="各模型累计用量">
           <thead>
             <tr>
               <th>模型</th>
@@ -207,7 +224,14 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
                 ] as const
               ).map(([key, title]) => (
                 <th key={key} aria-sort={sort === key ? 'descending' : 'none'}>
-                  <button className="sort" type="button" onClick={() => changeSort(key)}>
+                  <button
+                    className="sort"
+                    type="button"
+                    onClick={() => {
+                      changeSort(key)
+                      setLimit(50)
+                    }}
+                  >
                     {title}
                     {sort === key ? ' ↓' : ''}
                   </button>
@@ -217,8 +241,8 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
             </tr>
           </thead>
           <tbody>
-            {rows.slice(0, small ? 5 : undefined).map((row, index) => {
-              const share = ratio(row.tokens, total)
+            {rows.slice(0, small ? 5 : limit).map((row, index) => {
+              const share = percentage(row.tokens, total)
               return (
                 <tr key={row.name + index}>
                   <td>
@@ -249,7 +273,21 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
           </tbody>
         </table>
       </div>
-      {!rows.length && <div className="empty">{search ? '没有匹配的模型' : '暂无分模型数据'}</div>}
+      {!rows.length && (
+        <div className="empty">
+          {!data.snapshot.services.some((s) => s.key === 'live' && s.status === 'ok')
+            ? '集群快照不可用，无法读取模型用量'
+            : models.length && query ? '没有匹配的模型' : '暂无分模型数据'}
+        </div>
+      )}
+      {!small && rows.length > 0 && (
+        <div className="model-count">
+          <small role="status">已显示 {Math.min(limit, rows.length)} / {rows.length} 个模型</small>
+          {rows.length > limit && (
+            <button className="btn" type="button" onClick={() => setLimit((n) => n + 50)}>显示更多模型</button>
+          )}
+        </div>
+      )}
       {!small && (
         <p className="subtle">模型统计为当前快照中的累计自报值。探索用量已计入总量，汇总范围由 Host 决定。</p>
       )}
@@ -259,7 +297,7 @@ function Models({ data, small = false }: { data: Overview; small?: boolean }) {
 type Props = { data: Overview; ops?: OpsSummary; hours: number }
 export function Home({ data, ops, hours }: Props) {
   const { metrics: m, alerts, services } = data.snapshot
-  const active = services.filter((x) => x.status !== 'retired')
+  const health = sourceHealth(services)
   const out = ops?.outcomes
   const sched = ops?.schedule
   const perf = ops?.pool_perf
@@ -309,7 +347,7 @@ export function Home({ data, ops, hours }: Props) {
           {sched && (
             <div className="wb-schedule">
               <Radio size={15} color="#5556db" />
-              <strong>调度模式：{sched.mode ?? 'normal'}</strong>
+              <strong>调度模式 {sched.mode || '未上报'}</strong>
               <span className="tag">代次 #{sched.generation ?? '—'}</span>
               {sched.task_id && <span className="tag ok">聚焦 {sched.task_id}</span>}
               {sched.body && <span className="subtle">{sched.body}</span>}
@@ -335,7 +373,7 @@ export function Home({ data, ops, hours }: Props) {
           <div className="pool-info">
             {[
               ['占用', m.busy],
-              ['空闲', m.slots == null || m.busy == null ? null : Math.max(0, m.slots - m.busy)],
+              ['排队作业', m.queued],
               ['总槽位', m.slots],
             ].map(([name, v]) => (
               <div key={name}>
@@ -351,10 +389,9 @@ export function Home({ data, ops, hours }: Props) {
           {perf && (perf.attempt_p95_ms != null || perf.rss_p95_mb != null) && (
             <div className="pool-note">
               <Timer size={15} />
-              编译耗时 P95 / 内存 P95
+              核验耗时 P95 / 内存 P95
               <strong>
-                {perf.attempt_p95_ms != null ? `${(perf.attempt_p95_ms / 1000).toFixed(1)}s` : '—'} /{' '}
-                {perf.rss_p95_mb != null ? `${(perf.rss_p95_mb / 1024).toFixed(1)}GB` : '—'}
+                {scaled(perf.attempt_p95_ms, 1000, ' 秒')} / {scaled(perf.rss_p95_mb, 1, ' MB')}
               </strong>
             </div>
           )}
@@ -374,10 +411,10 @@ export function Home({ data, ops, hours }: Props) {
             </a>
           </div>
           <div className="health">
-            <i className={active.every((s) => s.status === 'ok') ? 'led' : 'led warn'} />
+            <i className={health.healthy ? 'led' : 'led warn'} />
             核心数据源可用
             <strong>
-              {active.filter((s) => s.status === 'ok').length} / {active.length}
+              {health.label}
             </strong>
           </div>
           {alertRows.slice(0, 6).map(({ code, severity, message }, i) => (
@@ -389,7 +426,7 @@ export function Home({ data, ops, hours }: Props) {
               </div>
               {code === 'PENDING_REPLAN_PROPOSALS' && (
                 <a href="#tasks" className="detail-link" style={{ marginLeft: 'auto' }}>
-                  去审批
+                  查看提案
                 </a>
               )}
             </div>
@@ -427,8 +464,10 @@ export function Home({ data, ops, hours }: Props) {
                   </div>
                   <div className="wb-tags">
                     {v.tier && <span className="tag">{v.tier}</span>}
-                    <span className={`tag ${v.ok ? 'ok' : 'bad'}`}>{v.ok ? '通过' : '拒绝'}</span>
-                    <small className="numeric">{v.duration_ms != null ? `${(v.duration_ms / 1000).toFixed(1)}s` : ''}</small>
+                    <span className={`tag ${v.ok == null ? '' : v.ok ? 'ok' : 'bad'}`}>
+                      {v.ok == null ? '结果未上报' : v.ok ? '通过' : '拒绝'}
+                    </span>
+                    <small className="numeric">{scaled(v.duration_ms, 1000, ' 秒')}</small>
                   </div>
                 </div>
               ))
@@ -457,7 +496,7 @@ export function Home({ data, ops, hours }: Props) {
                     </span>
                   </div>
                   <span className={`tag ${c.outcome === 'VERIFIED' || c.outcome === 'ok' ? 'ok' : ''}`}>
-                    {c.outcome ?? '完成'}
+                    {c.outcome ?? '结果未上报'}
                   </span>
                 </div>
               ))
@@ -472,11 +511,7 @@ export function Home({ data, ops, hours }: Props) {
 }
 function exportHistory(history: Sample[]) {
   if (!history.length) return
-  const columns = Object.keys(history[0]) as (keyof Sample)[]
-  const csv = [
-    columns.join(','),
-    ...history.map((row) => columns.map((key) => row[key] ?? '').join(',')),
-  ].join('\r\n')
+  const csv = sampleCsv(history)
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }))
   const link = document.createElement('a')
   link.href = url
@@ -484,13 +519,13 @@ function exportHistory(history: Sample[]) {
   link.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
-export function Usage({ data, hours }: Props) {
+export function Usage({ data, hours, allowExport = true }: Props & { allowExport?: boolean }) {
   const m = data.snapshot.metrics
   const fields = [
     ['自报输入', m.input],
     ['自报输出', m.output],
     ['探索用量', m.exploration],
-    ['编译总时长（秒）', m.compile_seconds],
+    ['编译总时长（秒）', m.compile_seconds, true],
   ] as const
   return (
     <div className="stack">
@@ -499,11 +534,12 @@ export function Usage({ data, hours }: Props) {
           <h2>
             <Database size={18} />
             累计用量
+            <span className="tag">不含账单与贡献积分</span>
           </h2>
           <button
             type="button"
             className="btn"
-            disabled={!data.history.length}
+            disabled={!data.history.length || !allowExport}
             onClick={() => exportHistory(data.history)}
           >
             <FileDown size={16} />
@@ -511,16 +547,19 @@ export function Usage({ data, hours }: Props) {
           </button>
         </div>
         <div className="totals">
-          {fields.map(([name, value]) => (
+          {fields.map(([name, value, fractional]) => (
             <div key={name}>
               <small>{name}</small>
-              <b>{fmt(value)}</b>
+              <b>{fmt(value, fractional)}</b>
             </div>
           ))}
         </div>
         <p className="subtle">
-          <Timer size={14} /> Token
-          为参与端自报值，历史早期记录不含输入/输出拆分故分项之和小于总量。时间选择影响趋势与 CSV 导出。
+          <Timer size={14} />
+          <span>
+            Token 由参与端自报，早期记录可能缺少输入与输出拆分。时间范围仅影响趋势和 CSV。
+            导出包含计算增量用的起始样本，未上报或超出精度的值留空。
+          </span>
         </p>
       </section>
       <Trend data={data} hours={hours} />
