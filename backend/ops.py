@@ -1,5 +1,6 @@
 """Operational projections for the full ProofMesh v4.4+ admin workbench."""
 
+import math
 import re
 
 _CREDENTIAL = re.compile(
@@ -411,3 +412,164 @@ def redact_secrets(value, secrets_list: list[str]):
     if isinstance(value, list):
         return [redact_secrets(v, needles) for v in value]
     return value
+
+
+TASK_FILTERS = ("all", "proposals", "replan", "dispatch", "paused", "ready")
+
+
+def compact_task(raw: dict) -> dict | None:
+    """Project one Host task catalogue row down to lightweight workbench fields."""
+    if not isinstance(raw, dict):
+        return None
+    tid = _text(raw.get("task_id"), 128)
+    if not tid:
+        return None
+    out: dict = {
+        "task_id": tid,
+        "status": _text(raw.get("status"), 32) or "UNKNOWN",
+    }
+    for key, lim in (
+        ("module_name", 240),
+        ("backend", 32),
+        ("pause_reason", 240),
+        ("owner_planner", 128),
+    ):
+        val = _text(raw.get(key), lim)
+        if val is not None:
+            out[key] = val
+    for key in (
+        "priority",
+        "open_nodes",
+        "leased_nodes",
+        "paused_count",
+        "verified_leaves",
+        "total_leaves",
+        "needs_replan_nodes",
+        "pending_replan_proposals",
+    ):
+        val = _int(raw.get(key))
+        if val is not None:
+            out[key] = val
+    for key in ("dispatch_enabled", "catalogue_paused"):
+        val = _bool(raw.get(key))
+        if val is not None:
+            out[key] = val
+    act = _num(raw.get("recent_activity_at"))
+    if act is not None:
+        out["recent_activity_at"] = act
+    raw_tags = raw.get("tags")
+    if isinstance(raw_tags, list):
+        out["tags"] = [t for t in (_text(x, 64) for x in raw_tags[:24]) if t]
+    solv = raw.get("solvability")
+    if isinstance(solv, dict) and isinstance(solv.get("ready"), bool):
+        out["solvability"] = {"ready": solv["ready"]}
+    return out
+
+
+def compact_tasks(raw_tasks: list) -> list[dict]:
+    if not isinstance(raw_tasks, list):
+        return []
+    out: list[dict] = []
+    for row in raw_tasks:
+        item = compact_task(row)
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def _matches_task_filter(t: dict, filter_key: str) -> bool:
+    if filter_key == "proposals":
+        return (t.get("pending_replan_proposals") or 0) > 0
+    if filter_key == "replan":
+        return (t.get("needs_replan_nodes") or 0) > 0
+    if filter_key == "dispatch":
+        return t.get("dispatch_enabled") is True and not t.get("catalogue_paused")
+    if filter_key == "paused":
+        return bool(t.get("catalogue_paused")) or t.get("dispatch_enabled") is False
+    if filter_key == "ready":
+        solv = t.get("solvability")
+        return isinstance(solv, dict) and solv.get("ready") is True
+    return True
+
+
+def _matches_task_query(t: dict, needle: str) -> bool:
+    if not needle:
+        return True
+    if needle in t["task_id"].lower():
+        return True
+    for key in ("module_name", "owner_planner"):
+        val = t.get(key)
+        if isinstance(val, str) and needle in val.lower():
+            return True
+    tags = t.get("tags")
+    if isinstance(tags, list) and any(
+        isinstance(tag, str) and needle in tag.lower() for tag in tags
+    ):
+        return True
+    return False
+
+
+def query_tasks_page(
+    tasks: list[dict],
+    *,
+    filter_key: str = "all",
+    q: str = "",
+    page: int = 1,
+    limit: int | None = None,
+    target_id: str = "",
+) -> dict:
+    """Compute filter counts, apply search/filter/sort, and optionally paginate."""
+    counts = {
+        key: (
+            len(tasks)
+            if key == "all"
+            else sum(1 for t in tasks if _matches_task_filter(t, key))
+        )
+        for key in TASK_FILTERS
+    }
+    needle = q.strip().lower()
+    matched = [
+        t
+        for t in tasks
+        if _matches_task_filter(t, filter_key) and _matches_task_query(t, needle)
+    ]
+    matched.sort(
+        key=lambda t: (
+            -(t.get("pending_replan_proposals") or 0),
+            -(t.get("priority") or 0),
+        )
+    )
+    target = (
+        next((t for t in tasks if t["task_id"] == target_id), None)
+        if target_id
+        else None
+    )
+    if limit is None:
+        res = {
+            "tasks": matched,
+            "total": len(tasks),
+            "filtered": len(matched),
+            "counts": counts,
+            "remote_page": False,
+        }
+        if target_id:
+            res["target"] = target
+        return res
+
+    page_size = max(1, min(100, int(limit)))
+    total_pages = max(1, math.ceil(len(matched) / page_size))
+    cur_page = max(1, min(int(page), total_pages))
+    start = (cur_page - 1) * page_size
+    res = {
+        "tasks": matched[start : start + page_size],
+        "total": len(tasks),
+        "filtered": len(matched),
+        "page": cur_page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "counts": counts,
+        "remote_page": True,
+    }
+    if target_id:
+        res["target"] = target
+    return res

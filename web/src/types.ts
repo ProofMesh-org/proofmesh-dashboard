@@ -169,6 +169,10 @@ export type OpsSummary = {
   } | null
 }
 
+export type TaskFilter = 'all' | 'proposals' | 'replan' | 'dispatch' | 'paused' | 'ready'
+
+export type TaskCounts = Record<TaskFilter, number>
+
 export type TaskItem = {
   task_id: string
   module_name?: string | null
@@ -190,6 +194,18 @@ export type TaskItem = {
   pending_replan_proposals: number
   recent_activity_at?: number | null
   solvability?: { ready?: boolean; blockers?: string[]; tags?: string[] } | null
+}
+
+export type TasksData = {
+  tasks: TaskItem[]
+  total?: number
+  filtered?: number
+  page?: number
+  page_size?: number
+  total_pages?: number
+  counts?: TaskCounts
+  target?: TaskItem | null
+  remote_page?: boolean
 }
 
 export type TaskProposal = {

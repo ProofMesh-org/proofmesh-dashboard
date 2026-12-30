@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
-from backend.upstream import Upstream, UpstreamError
+from backend.upstream import Upstream, UpstreamAPIError, UpstreamError
 
 ORIGIN = "https://host.invalid"
 TOKEN = "example-test-only"
@@ -235,3 +235,17 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
                 await self.host.maintenance(False)
             self.assertEqual(str(cm.exception), status)
             self.respond.assert_awaited_once()
+
+    async def test_get_tasks_uses_dedicated_limit_and_reports_too_large_distinctly(self):
+        big_tasks = [{"task_id": f"T-{i}", "pad": "x" * 200} for i in range(50)]
+        self.respond.return_value = httpx.Response(200, json=big_tasks)
+        with patch("backend.upstream._MAX_BYTES", 64):
+            rows = await self.host.get_tasks()
+        self.assertEqual(len(rows), 50)
+
+        self.respond.return_value = httpx.Response(200, json=big_tasks)
+        with patch("backend.upstream._TASKS_MAX_BYTES", 64):
+            with self.assertRaises(UpstreamAPIError) as cm:
+                await self.host.get_tasks()
+        self.assertEqual(cm.exception.status, 502)
+        self.assertEqual(cm.exception.detail, "Host 响应体积超限")

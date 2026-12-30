@@ -21,14 +21,16 @@ import type {
   OpsConfigData,
   Session,
   SettingEntry,
+  TaskFilter,
   TaskItem,
   TaskProposal,
+  TasksData,
   TokenRow,
 } from './types'
 import {
   activeDynamic, adminCountOf, businessRestriction, canReload, correctionReceipt, editableSetting, githubPage, githubPath,
   matchesCorrection, matchesNotice, mergeNotices, noticeKey, noticePayload, parseRoles, readRoles, sameAttribution,
-  sameRoles, tokenRoles, validateNotice, validNode, validPriority, validSegment, validVersion, type CorrectionResult,
+  sameRoles, tasksPage, tasksPath, tokenRoles, validateNotice, validNode, validPriority, validSegment, validVersion, type CorrectionResult,
 } from './opsPolicy'
 import './workbench.css'
 
@@ -257,15 +259,13 @@ function ModalDialog({
 
 /* =========================== 1. 任务与提案管理 =========================== */
 
-type TaskFilter = 'all' | 'proposals' | 'replan' | 'dispatch' | 'paused' | 'ready'
-
 export function TasksPage(props: PageProps) {
   const { session, onAuthLost } = props
-  const detail = useDetail<{ tasks: TaskItem[] }>(onAuthLost)
+  const detail = useDetail<TasksData>(onAuthLost)
   const { loading } = detail
-  const tasks = detail.data?.tasks ?? []
   const change = useChange(props)
   const [search, setSearch] = useState('')
+  const [appliedSearch, setAppliedSearch] = useState('')
   const [filter, setFilter] = useState<TaskFilter>('all')
   const [page, setPage] = useState(1)
   // Priority edit state
@@ -278,56 +278,50 @@ export function TasksPage(props: PageProps) {
   const proposals = proposalDetail.data?.proposals ?? []
   const writable = !businessRestriction(session, 'task.policy') && detail.ready && !change.busy
 
-  function loadTasks() {
-    return detail.read(() => api<{ tasks: TaskItem[] }>('ops/tasks'), res =>
-      Array.isArray(res.tasks) && res.tasks.every(t => typeof t?.task_id === 'string' &&
-        (t.tags == null || (Array.isArray(t.tags) && t.tags.every(tag => typeof tag === 'string')))))
+  const validTaskRow = (t: unknown): t is TaskItem => {
+    const row = t as TaskItem | null
+    return typeof row?.task_id === 'string' &&
+      (row.tags == null || (Array.isArray(row.tags) && row.tags.every(tag => typeof tag === 'string')))
+  }
+
+  function loadTasks(
+    nextFilter = filter,
+    nextQuery = appliedSearch,
+    nextPage = page,
+    opts?: { refresh?: boolean; targetId?: string },
+  ) {
+    return detail.read(
+      () => api<TasksData>(tasksPath(nextFilter, nextQuery, nextPage, opts)),
+      res => Array.isArray(res.tasks) && res.tasks.every(validTaskRow) &&
+        (res.target === undefined || res.target === null || validTaskRow(res.target)),
+    )
   }
 
   useEffect(() => {
-    void loadTasks()
-  }, [])
+    const timer = setTimeout(() => {
+      setAppliedSearch((prev) => {
+        const trimmed = search.trim()
+        if (prev !== trimmed) setPage(1)
+        return trimmed
+      })
+    }, search.trim() === appliedSearch ? 0 : 200)
+    return () => clearTimeout(timer)
+  }, [search, appliedSearch])
 
-  const counts = useMemo(
-    () => ({
-      all: tasks.length,
-      proposals: tasks.filter((t) => (t.pending_replan_proposals ?? 0) > 0).length,
-      replan: tasks.filter((t) => (t.needs_replan_nodes ?? 0) > 0).length,
-      dispatch: tasks.filter((t) => t.dispatch_enabled === true && !t.catalogue_paused).length,
-      paused: tasks.filter((t) => t.catalogue_paused || t.dispatch_enabled === false).length,
-      ready: tasks.filter((t) => t.solvability?.ready).length,
-    }),
-    [tasks],
+  useEffect(() => {
+    void loadTasks(filter, appliedSearch, page)
+  }, [filter, appliedSearch, page])
+
+  const { slice, counts, total: totalCount, filtered: filteredCount, totalPages, curPage } = useMemo(
+    () => tasksPage(detail.data, filter, appliedSearch, page),
+    [detail.data, filter, appliedSearch, page],
   )
 
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase()
-    return tasks
-      .filter((t) => {
-        if (filter === 'proposals' && !(t.pending_replan_proposals > 0)) return false
-        if (filter === 'replan' && !(t.needs_replan_nodes > 0)) return false
-        if (filter === 'dispatch' && (t.dispatch_enabled !== true || t.catalogue_paused)) return false
-        if (filter === 'paused' && !t.catalogue_paused && t.dispatch_enabled !== false) return false
-        if (filter === 'ready' && !t.solvability?.ready) return false
-        if (!q) return true
-        return (
-          t.task_id.toLowerCase().includes(q) ||
-          (t.module_name ?? '').toLowerCase().includes(q) ||
-          (t.owner_planner ?? '').toLowerCase().includes(q) ||
-          (t.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
-        )
-      })
-      .sort(
-        (a, b) =>
-          (b.pending_replan_proposals ?? 0) - (a.pending_replan_proposals ?? 0) ||
-          (b.priority ?? 0) - (a.priority ?? 0),
-      )
-  }, [tasks, search, filter])
-
-  const pageSize = 25
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
-  const curPage = Math.min(page, totalPages)
-  const slice = filtered.slice((curPage - 1) * pageSize, curPage * pageSize)
+  function findTarget(res: TasksData | undefined, taskId: string) {
+    if (!res) return undefined
+    if (res.target !== undefined) return res.target ?? undefined
+    return res.tasks.find(t => t.task_id === taskId)
+  }
 
   function updatePolicy(task: TaskItem, policy: { priority: number } | { dispatch_enabled: boolean }) {
     if (!writable || !validSegment(task.task_id)) return
@@ -338,20 +332,21 @@ export function TasksPage(props: PageProps) {
       policy.dispatch_enabled ? '暂停调度 → 开启调度' : '开启调度 → 暂停调度'
     const matches = (row?: Partial<TaskItem>) => row?.task_id === task.task_id &&
       (priority ? row.priority === policy.priority : row.dispatch_enabled === policy.dispatch_enabled)
+    const reload = () => loadTasks(filter, appliedSearch, curPage, { refresh: true, targetId: task.task_id })
     change.review({
       action: 'task.policy',
       title: priority ? '调整优先级' : policy.dispatch_enabled ? '开启调度' : '暂停调度',
       target: task.task_id,
       preview: <p>{summary}。仅影响该任务的后续派单，其他任务和全站维护状态不变。</p>,
       before: async () => {
-        const latest = (await loadTasks())?.tasks.find(t => t.task_id === task.task_id)
+        const latest = findTarget(await reload(), task.task_id)
         if (!latest || latest.status !== task.status || latest.priority !== task.priority ||
             latest.dispatch_enabled !== task.dispatch_enabled) return '任务缺失或策略已变化，请核对后重新确认。'
       },
       send: () => api<Partial<TaskItem>>(`ops/tasks/${encodeURIComponent(task.task_id)}/policy`, policy, session.csrf),
-      read: loadTasks,
+      read: reload,
       receipt: result => matches(result) ? summary : undefined,
-      matches: (_, current) => matches(current.tasks.find(t => t.task_id === task.task_id)),
+      matches: (_, current) => matches(findTarget(current, task.task_id)),
     })
   }
 
@@ -372,9 +367,9 @@ export function TasksPage(props: PageProps) {
           <h2>
             <ListChecks size={18} />
             任务调度与重拆提案
-            {detail.data && <span className="tag" role="status">{filtered.length} / {tasks.length}</span>}
+            {detail.data && <span className="tag" role="status">{filteredCount} / {totalCount}</span>}
           </h2>
-          <button type="button" className="btn sm" onClick={() => void loadTasks()} disabled={loading || change.busy}>
+          <button type="button" className="btn sm" onClick={() => void loadTasks(filter, appliedSearch, curPage, { refresh: true })} disabled={loading || change.busy}>
             <RefreshCw size={14} className={loading ? 'rotate' : ''} /> 刷新任务
           </button>
         </div>
@@ -388,8 +383,8 @@ export function TasksPage(props: PageProps) {
             <Search size={16} />
             <input
               type="search"
-              aria-label="本地筛选已加载任务，按任务 ID、模块、负责人或标签查找"
-              placeholder="本地筛选任务 / 模块 / 负责人 / 标签"
+              aria-label="按任务 ID、模块、负责人或标签筛选任务"
+              placeholder="筛选任务 / 模块 / 负责人 / 标签"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value)
@@ -517,16 +512,16 @@ export function TasksPage(props: PageProps) {
             {totalPages > 1 && (
               <div className="row" style={{ marginTop: 14 }}>
                 <span className="subtle" style={{ marginRight: 'auto' }}>
-                  第 {curPage} / {totalPages} 页（共 {filtered.length} 条）
+                  第 {curPage} / {totalPages} 页（共 {filteredCount} 条）
                 </span>
-                <button type="button" className="btn sm" disabled={curPage <= 1} onClick={() => setPage((p) => p - 1)}>
+                <button type="button" className="btn sm" disabled={loading || curPage <= 1} onClick={() => setPage(Math.max(1, curPage - 1))}>
                   上一页
                 </button>
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={curPage >= totalPages}
-                  onClick={() => setPage((p) => p + 1)}
+                  disabled={loading || curPage >= totalPages}
+                  onClick={() => setPage(Math.min(totalPages, curPage + 1))}
                 >
                   下一页
                 </button>
@@ -534,7 +529,7 @@ export function TasksPage(props: PageProps) {
             )}
           </>
         ) : (
-          <div className="empty">{tasks.length ? '已加载的任务中没有匹配项' : '本次读取未返回任务'}</div>
+          <div className="empty">{totalCount ? '没有匹配筛选条件的任务' : '本次读取未返回任务'}</div>
         )}
       </section>
 
