@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import {
   Activity,
   Bell,
@@ -23,8 +23,8 @@ import './operations.css'
 
 const number = new Intl.NumberFormat('zh-CN')
 function count(value: number | null | undefined) {
-  if (value == null || !Number.isFinite(value)) return '—'
-  return value > Number.MAX_SAFE_INTEGER ? `≈${value.toExponential(3)}` : number.format(value)
+  if (value == null || !Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER) return '—'
+  return number.format(value)
 }
 
 const jobStates = new Map([
@@ -86,23 +86,25 @@ function isCooling(w: WorkerRow) {
   return typeof w.cooldown_until === 'number' && w.cooldown_until * 1000 > Date.now()
 }
 
-export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
+export function Fleet({ data, ops, demo }: { data: Overview; ops?: OpsSummary; demo?: boolean }) {
   const { metrics, capacity, jobs, builds } = data.snapshot
   const { busy, slots } = metrics
-  const hasRatio = busy != null && slots != null && slots > 0 && busy >= 0 && busy <= slots
+  const hasRatio = busy != null && slots != null && Number.isSafeInteger(busy) && Number.isSafeInteger(slots) &&
+    slots > 0 && busy >= 0 && busy <= slots
   const [workerSearch, setWorkerSearch] = useState('')
   const [showUnreported, setShowUnreported] = useState(false)
 
   const workers = ops?.workers ?? []
   const needle = workerSearch.trim().toLowerCase()
-  const filteredWorkers = workers.filter(
+  const [workerPage, setWorkerPage] = useState(1)
+  const filteredWorkers = useMemo(() => workers.filter(
     (w) =>
       !needle ||
-      w.worker_id.toLowerCase().includes(needle) ||
-      (w.display_name ?? '').toLowerCase().includes(needle) ||
-      (w.member_id ?? '').toLowerCase().includes(needle) ||
-      w.status.toLowerCase().includes(needle),
-  )
+      [w.worker_id, w.display_name, w.member_id, w.status].some(item =>
+        typeof item === 'string' && item.toLowerCase().includes(needle)),
+  ), [workers, needle])
+  const workerPages = Math.max(1, Math.ceil(filteredWorkers.length / 25))
+  const page = Math.min(workerPage, workerPages)
 
   const reportedCapacity = capacity.filter((r) => r.workers != null || r.free != null || r.queued != null)
   const visibleCapacity = showUnreported || !reportedCapacity.length ? capacity : reportedCapacity
@@ -112,8 +114,6 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
 
   return (
     <div className="stack ops-fleet">
-      <HostProbePanel refreshTick={data.snapshot.at} />
-
       <dl className="panel ops-stats numeric">
         <div>
           <dt>
@@ -158,7 +158,7 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
               验证池运行性能（外部 Verifier 近期窗口）
             </h2>
             <div className="wb-tags">
-              {Object.entries(perf.attempt_classes).map(([cls, n]) => (
+              {Object.entries(perf.attempt_classes ?? {}).map(([cls, n]) => (
                 <span key={cls} className={`tag ${cls === 'passed' ? 'ok' : ''}`}>
                   {cls}: {count(n)}
                 </span>
@@ -197,15 +197,16 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
           <h2>
             <Server size={17} />
             验证节点明细
-            <span className="tag">{filteredWorkers.length} 台</span>
+            {ops && <span className="tag" role="status">{filteredWorkers.length} / {workers.length} 台</span>}
           </h2>
           <label className="search">
             <Search size={16} />
             <input
               type="search"
-              placeholder="按节点 ID / 成员 / 状态筛选"
+              aria-label="本地筛选已上报的验证节点，按节点 ID、成员或状态查找"
+              placeholder="本地筛选节点 / 成员 / 状态"
               value={workerSearch}
-              onChange={(e) => setWorkerSearch(e.target.value)}
+              onChange={(e) => { setWorkerSearch(e.target.value); setWorkerPage(1) }}
             />
           </label>
         </div>
@@ -223,7 +224,7 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
                 </tr>
               </thead>
               <tbody>
-                {filteredWorkers.map((w) => {
+                {filteredWorkers.slice((page - 1) * 25, page * 25).map((w) => {
                   const cooling = isCooling(w)
                   return (
                     <tr key={w.worker_id}>
@@ -238,15 +239,16 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
                             <span className="tag bad">已熔断隔离</span>
                           ) : (
                             <span className={`tag ${w.status === 'ONLINE' ? 'ok' : ''}`}>
-                              {w.status === 'ONLINE' ? '在线' : w.status}
+                              {w.status === 'ONLINE' ? '在线' : w.status || '状态未上报'}
                             </span>
                           )}
                           <span className={`tag ${w.trusted ? 'ok' : ''}`}>
-                            {w.trusted ? '可信' : w.shared_drafts ? '共享草稿' : '草稿'}
+                            {w.trusted === true ? '可信' : w.shared_drafts ? '共享草稿' : w.trusted === false ? '草稿' : '授信未知'}
                           </span>
-                          {!w.quarantined && w.trusted && w.trusted_dispatch != null && (
-                            <span className={`tag ${w.trusted_dispatch ? 'ok' : ''}`}>
-                              {w.trusted_dispatch ? '正式 L1' : w.probe_pending ? '待自检' : '暂停正式'}
+                          {!w.quarantined && w.trusted && (
+                            <span className={`tag ${!w.probe_pending && w.trusted_dispatch ? 'ok' : ''}`}>
+                              {w.probe_pending ? '待自检' : w.trusted_dispatch === true ? '允许正式派单' :
+                                w.trusted_dispatch === false ? '暂停正式' : '正式派单未知'}
                             </span>
                           )}
                         </div>
@@ -259,9 +261,7 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
                       </td>
                       <td className="numeric">
                         {count(w.active_jobs)} / {count(w.max_concurrency)}
-                        {w.available_slots != null && (
-                          <span className="wb-cell-sub">空闲槽位 {count(w.available_slots)}</span>
-                        )}
+                        <span className="wb-cell-sub">上报可用 {count(w.available_slots)}</span>
                       </td>
                       <td className="numeric">
                         {w.verification_checks != null
@@ -277,8 +277,8 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
                         {w.quarantined ? (
                           <span className="tag bad">{w.quarantine_reason || '已隔离'}</span>
                         ) : (
-                          <span className={`tag ${cooling ? 'bad' : w.status === 'ONLINE' ? 'ok' : ''}`}>
-                            {cooling ? `冷静中 ${w.cooldown_reason || ''}` : w.health_status || '正常'}
+                          <span className={`tag ${cooling ? 'bad' : w.health_status === 'HEALTHY' ? 'ok' : ''}`}>
+                            {cooling ? `冷静中 ${w.cooldown_reason || ''}` : w.health_status || '健康状态未上报'}
                           </span>
                         )}
                         <span className="wb-cell-sub">{fmtTime(w.last_heartbeat_at)}</span>
@@ -290,7 +290,14 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
             </table>
           </div>
         ) : (
-          <div className="empty">{workers.length ? '没有匹配的验证节点' : '暂无已登记的验证节点明细'}</div>
+          <div className="empty">{!ops ? '运维摘要不可用，无法确认节点明细' : workers.length ? '已加载的节点中没有匹配项' : '本次摘要未返回验证节点明细'}</div>
+        )}
+        {workerPages > 1 && (
+          <div className="row ops-note" role="group" aria-label="节点明细分页">
+            <span className="subtle" role="status">第 {page} / {workerPages} 页</span>
+            <button type="button" className="btn sm" disabled={page <= 1} onClick={() => setWorkerPage(page - 1)}>上一页</button>
+            <button type="button" className="btn sm" disabled={page >= workerPages} onClick={() => setWorkerPage(page + 1)}>下一页</button>
+          </div>
         )}
       </section>
 
@@ -301,7 +308,7 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
               <Layers size={17} />
               验证容量
             </h2>
-            {hiddenTiers > 0 && (
+            {hiddenTiers > 0 && reportedCapacity.length > 0 && (
               <button type="button" className="btn sm" onClick={() => setShowUnreported((v) => !v)}>
                 {showUnreported ? '仅看已上报档位' : `显示未上报 (${hiddenTiers})`}
               </button>
@@ -337,8 +344,8 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
               {jobs.map(({ state, count: n }) => (
                 <tr key={state}>
                   <td>
-                    <span className={state.startsWith('FAILED') ? 'ops-failure' : ''}>
-                      {jobStates.get(state) ?? state}
+                    <span className={state?.startsWith('FAILED') ? 'ops-failure' : ''}>
+                      {jobStates.get(state) ?? (state || '状态未上报')}
                     </span>{' '}
                     <code className="subtle">{state}</code>
                   </td>
@@ -351,6 +358,8 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
           )}
         </section>
       </div>
+
+      <HostProbePanel refreshTick={data.snapshot.at} demo={demo} />
 
       {leases.length > 0 && (
         <section className="panel">
@@ -414,7 +423,7 @@ export function Fleet({ data, ops }: { data: Overview; ops?: OpsSummary }) {
   )
 }
 
-const serviceNames = new Map([
+export const serviceNames = new Map([
   ['live', '集群快照'],
   ['overview', '管理概览'],
   ['pool', '验证池'],
@@ -425,7 +434,7 @@ const serviceNames = new Map([
   ['reflux', '回流拥塞'],
   ['breaker', '任务熔断'],
 ])
-const serviceStates = new Map([
+export const serviceStates = new Map([
   ['ok', '可用'],
   ['unavailable', '不可用'],
   ['retired', '已退役'],
@@ -451,9 +460,9 @@ export function alertLabel(code: string) {
   return alertsByCode.get(code) ?? '集群提醒'
 }
 
-type ToolsProps = { data: Overview; ops?: OpsSummary; session: Session; onChange: (enabled: boolean) => void }
+type ToolsProps = { data: Overview; ops?: OpsSummary; session: Session; maintenanceBlocked?: string; onChange: (enabled: boolean) => void }
 
-export function Tools({ data, ops, session, onChange }: ToolsProps) {
+export function Tools({ data, ops, session, maintenanceBlocked, onChange }: ToolsProps) {
   const { maintenance, services, alerts } = data.snapshot
   const writable = session.authenticated && session.writable && !!session.csrf
   const known = typeof maintenance === 'boolean'
@@ -480,14 +489,15 @@ export function Tools({ data, ops, session, onChange }: ToolsProps) {
               ? '无法确认当前状态，已禁止切换。'
               : session.mode === 'demo'
                 ? '演示操作只会改变模拟状态。'
-                : '维护期间，主机将拒绝大部分 API 与 MCP 请求。'}
+                : '作用于当前连接的整站 Host。维护期间大部分 API 与 MCP 请求将被拒绝，恢复时请关闭维护模式。'}
             {!writable && ' 当前会话为只读。'}
+            {maintenanceBlocked && <strong className="ops-failure"> {maintenanceBlocked}</strong>}
           </p>
         </div>
         <button
           type="button"
           className="btn"
-          disabled={!known || !writable}
+          disabled={!known || !writable || !!maintenanceBlocked}
           aria-describedby="maintenance-info"
           onClick={() => onChange(!maintenance)}
         >
@@ -624,22 +634,23 @@ export function AuditLog({ data }: { data: Overview }) {
         </h2>
         <span className="tag">仅本控制台</span>
       </div>
-      <p className="subtle ops-note">按时间倒序显示本控制台最近 50 条写操作与登录记录。维护请求与执行结果分行记录。</p>
+      <p className="subtle ops-note">本控制台仅保留近 7 天的记录，最多显示最近 50 条。维护请求与结果分行记录。共用操作员身份无法识别个人，业务变更请核对 Host 审计。</p>
       {data.audit.length ? (
         <Table name="本控制台操作记录" headings={['时间（UTC）', '操作', '操作者', '结果']}>
           {data.audit.map(({ at, action, actor, result }, index) => {
-            const stamp = new Date(at * 1000).toISOString()
+            const when = new Date(at * 1000)
+            const stamp = Number.isFinite(at) && Number.isFinite(when.getTime()) ? when.toISOString() : null
             const tone =
               result === 'success' ? 'ok' : result === 'failed' || result === 'conflict' ? 'bad' : ''
             return (
               <tr key={`${at}-${index}`}>
                 <td className="numeric">
-                  <time dateTime={stamp}>
+                  {stamp ? <time dateTime={stamp}>
                     {stamp.slice(0, 10)} {stamp.slice(11, 19)}
-                  </time>
+                  </time> : '—'}
                 </td>
                 <td>{actions.get(action) ?? action}</td>
-                <td>{actor === 'demo' ? '演示用户' : actor === 'operator' ? '操作员' : actor}</td>
+                <td>{actor === 'demo' ? '演示用户' : actor === 'operator' ? '共用操作员' : actor}</td>
                 <td>
                   <span className={`tag ${tone}`}>{results.get(result) ?? result}</span>
                 </td>

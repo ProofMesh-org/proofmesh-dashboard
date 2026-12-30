@@ -29,7 +29,20 @@ export type Snapshot = {
   jobs: { state: string; count: number | null }[]
   services: { key: string; status: string }[]
 }
-export type Session = { authenticated: boolean; mode: 'demo' | 'live'; writable: boolean; csrf: string }
+// UI action identifiers only. Session.writable reports the maintenance switch.
+export type BusinessAction =
+  | 'task.policy'
+  | 'token.trust' | 'token.untrust' | 'token.revoke'
+  | 'github.roles' | 'github.remove'
+  | 'notice.publish' | 'notice.schedule' | 'notice.revoke'
+  | 'setting.update' | 'tiers.reload'
+  | 'node.contributor'
+export type Session = {
+  authenticated: boolean
+  mode: 'demo' | 'live'
+  writable: boolean
+  csrf: string
+}
 export type Audit = { action: string; actor: string; result: string; at: number }
 export type Tool = { key: string; title: string; rows: { label: string; value: string }[] }
 export type Overview = {
@@ -213,6 +226,7 @@ export type TokenRow = {
   created_at?: number | null
   last_used_at?: number | null
   revoked_at?: number | null
+  expires_at?: number | null
 }
 
 export type GithubMember = {
@@ -241,6 +255,9 @@ export type SettingEntry = {
 
 export type NoticeItem = {
   id: number
+  request_key?: string
+  task_id?: string | null
+  deadline?: number | null
   publisher?: string
   body: string
   audience?: string

@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
-  Check,
   GitPullRequest,
   KeyRound,
   ListChecks,
@@ -12,18 +11,25 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react'
-import { api, errorMessage, fmtTime } from './api'
+import { api, errorMessage, Failure, fmtTime } from './api'
 import type {
   AdminNodeDetail,
+  BusinessAction,
   GithubData,
   GithubMember,
   NoticeItem,
   OpsConfigData,
   Session,
+  SettingEntry,
   TaskItem,
   TaskProposal,
   TokenRow,
 } from './types'
+import {
+  activeDynamic, adminCountOf, businessRestriction, canReload, correctionReceipt, editableSetting, githubPage, githubPath,
+  matchesCorrection, matchesNotice, mergeNotices, noticeKey, noticePayload, parseRoles, readRoles, sameAttribution,
+  sameRoles, tokenRoles, validateNotice, validNode, validPriority, validSegment, validVersion, type CorrectionResult,
+} from './opsPolicy'
 import './workbench.css'
 
 type PageProps = {
@@ -32,16 +38,176 @@ type PageProps = {
   onRefreshAll: () => void
 }
 
-function fromDateTimeLocal(value: string): number | null {
-  if (!value.trim()) return null
-  const ms = Date.parse(value)
-  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null
+function useDetail<T>(onAuthLost: () => void) {
+  const [data, setData] = useState<T | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [receivedAt, setReceivedAt] = useState<number>()
+  const sequence = useRef(0)
+  useEffect(() => () => { sequence.current++ }, [])
+
+  function clear() {
+    sequence.current++
+    setData(null)
+    setLoading(false)
+    setError('')
+    setReceivedAt(undefined)
+  }
+
+  async function read(fetch: () => Promise<T>, valid: (result: T) => boolean) {
+    const current = ++sequence.current
+    setLoading(true)
+    try {
+      const result = await fetch()
+      if (current !== sequence.current) return
+      if (!valid(result)) {
+        setError('响应缺少必要字段，请重新读取')
+        return
+      }
+      setData(result)
+      setReceivedAt(Date.now() / 1000)
+      setError('')
+      return result
+    } catch (e) {
+      if (current !== sequence.current) return
+      if (e instanceof Failure && (e.status === 401 || e.status === 403 || e.status === 404)) {
+        setData(null)
+        setReceivedAt(undefined)
+        if (e.status === 401) onAuthLost()
+      }
+      setError(errorMessage(e))
+    } finally {
+      if (current === sequence.current) setLoading(false)
+    }
+  }
+  return { data, loading, error, receivedAt, read, clear, ready: !!receivedAt && !loading && !error }
 }
 
-function parseRoles(raw: string | string[] | undefined): string[] {
-  if (Array.isArray(raw)) return raw.filter(Boolean)
-  if (typeof raw === 'string') return raw.split(',').map((s) => s.trim()).filter(Boolean)
-  return []
+function DetailStatus({ source, detail, session, action }: {
+  source: string
+  action: BusinessAction
+  detail: { receivedAt?: number; loading: boolean; error: string }
+  session: Session
+}) {
+  return (
+    <div className="wb-detail">
+      <span role="status">
+        {source} · {detail.receivedAt ? `上次读取 ${fmtTime(detail.receivedAt)}` : '尚未读取'}
+        {detail.loading && ' · 正在读取…'}
+        {detail.error && detail.receivedAt && ' · 上次数据可能已过期'}
+      </span>
+      <span>{businessRestriction(session, action) ?? '操作由 Host 核验权限'}</span>
+      {detail.error && <div className="wb-sub-banner" role="alert">读取失败 · {detail.error}</div>}
+    </div>
+  )
+}
+
+type Change<T, R> = {
+  action: BusinessAction
+  title: string
+  target: string
+  preview: React.ReactNode
+  before?: () => Promise<string | undefined>
+  send: () => Promise<T>
+  read: () => Promise<R | undefined>
+  receipt: (result: T) => string | undefined
+  matches: (result: T, current: R) => boolean
+  done?: () => void
+}
+
+function useChange({ session, onAuthLost, onRefreshAll }: PageProps) {
+  const [confirm, setConfirm] = useState<{ title: string; target: string; preview: React.ReactNode; blocked?: string; run: () => Promise<void> }>()
+  const [message, setMessage] = useState<{ text: string; warning?: boolean }>()
+  const [busy, setBusy] = useState(false)
+  const locked = useRef(false)
+  const active = useRef(true)
+  useEffect(() => {
+    active.current = true
+    return () => { active.current = false }
+  }, [])
+
+  function review<T, R>(change: Change<T, R>) {
+    if (locked.current || confirm) return
+    const { title, target, preview } = change
+    const blocked = businessRestriction(session, change.action)
+    async function run() {
+      if (!active.current || locked.current || blocked) return
+      locked.current = true
+      setBusy(true)
+      setConfirm(undefined)
+      const report = (text: string, warning = false) => setMessage({ text: `${title} · ${target} · ${text}`, warning })
+      let sent = false
+      try {
+        report('正在核对当前状态…')
+        const issue = await change.before?.()
+        if (!active.current) return
+        const reason = issue || businessRestriction(session, change.action)
+        if (reason) {
+          report('未提交。' + reason, true)
+          return
+        }
+        report('正在等待 Host 回执…')
+        sent = true
+        const result = await change.send()
+        if (!active.current) return
+        const receipt = change.receipt(result)
+        report((receipt ?? '回执不完整') + '，正在回读…')
+        const current = await change.read()
+        if (!active.current) return
+        if (!receipt) report('回执不完整，结果待核对。请查看最新记录，勿重复提交。', true)
+        else if (!current) report(receipt + '。回读失败，当前状态待核对。', true)
+        else if (!change.matches(result, current)) report(receipt + '。回读不一致或未找到对象，请核对当前状态。', true)
+        else {
+          report(receipt + '，已回读核对。')
+          change.done?.()
+        }
+      } catch (e) {
+        if (!active.current) return
+        if (e instanceof Failure && e.status === 401) {
+          onAuthLost()
+          return
+        }
+        const code = e instanceof Failure ? e.status : 0
+        const reason = !sent ? '未提交' : code === 409 ? '版本冲突，请核对最新值后重新确认' :
+          code >= 400 && code < 500 ? '请求被拒绝' : '结果未知，请先核对，勿重复提交'
+        report(reason + '。' + errorMessage(e), true)
+        if (sent) {
+          const current = await change.read()
+          if (active.current) report(reason + '。' + errorMessage(e) +
+            (current ? '。已重新读取详情，请核对当前状态。' : '。回读失败，当前状态待核对。'), true)
+        }
+      } finally {
+        if (active.current && sent) onRefreshAll()
+        locked.current = false
+        setBusy(false)
+      }
+    }
+    setConfirm({ title, target, preview, blocked, run })
+  }
+
+  const feedback = (
+    <>
+      {message && <div role={message.warning ? 'alert' : 'status'} className={`wb-sub-banner ${message.warning ? '' : busy ? 'working' : 'ok'}`}>{message.text}</div>}
+      {confirm && (
+        <ModalDialog title={confirm.blocked ? `仅预览 · ${confirm.title}` : confirm.title} onClose={() => setConfirm(undefined)}>
+          <strong>{confirm.target}</strong>
+          {confirm.preview}
+          {confirm.blocked ? (
+            <>
+              <p className="wb-sub-banner working">仅在此页面预览，未发送任何变更。{confirm.blocked}</p>
+              <div className="row"><button type="button" className="btn" onClick={() => setConfirm(undefined)}>返回编辑</button></div>
+            </>
+          ) : (
+            <div className="row">
+              <button type="button" className="btn" onClick={() => setConfirm(undefined)}>取消</button>
+              <button type="button" className="btn primary" disabled={busy} onClick={() => void confirm.run()}>确认{confirm.title}</button>
+            </div>
+          )}
+        </ModalDialog>
+      )}
+    </>
+  )
+  return { review, feedback, busy, clear: () => setMessage(undefined) }
 }
 
 function hasVerifierRole(roles: string[]) {
@@ -60,12 +226,16 @@ function ModalDialog({
   children: React.ReactNode
 }) {
   const ref = useRef<HTMLDialogElement>(null)
+  const labelId = useId()
   useEffect(() => {
-    ref.current?.showModal()
+    const dialog = ref.current
+    dialog?.showModal()
+    return () => dialog?.close()
   }, [])
   return (
     <dialog
       ref={ref}
+      aria-labelledby={labelId}
       className={large ? 'wb-modal-lg' : 'wb-modal'}
       onCancel={(e) => {
         e.preventDefault()
@@ -74,7 +244,7 @@ function ModalDialog({
     >
       <div className="stack">
         <div className="panel-head" style={{ marginBottom: 4 }}>
-          <h2>{title}</h2>
+          <h2 id={labelId}>{title}</h2>
           <button type="button" className="btn sm" onClick={onClose}>
             关闭
           </button>
@@ -89,41 +259,29 @@ function ModalDialog({
 
 type TaskFilter = 'all' | 'proposals' | 'replan' | 'dispatch' | 'paused' | 'ready'
 
-export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
-  const [tasks, setTasks] = useState<TaskItem[]>([])
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState('')
-  const [ok, setOk] = useState('')
+export function TasksPage(props: PageProps) {
+  const { session, onAuthLost } = props
+  const detail = useDetail<{ tasks: TaskItem[] }>(onAuthLost)
+  const { loading } = detail
+  const tasks = detail.data?.tasks ?? []
+  const change = useChange(props)
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<TaskFilter>('all')
   const [page, setPage] = useState(1)
-  const [busyId, setBusyId] = useState('')
-
   // Priority edit state
   const [priorityTarget, setPriorityTarget] = useState<TaskItem | null>(null)
   const [priorityDraft, setPriorityDraft] = useState('')
 
   // Proposals modal state
   const [proposalTask, setProposalTask] = useState<TaskItem | null>(null)
-  const [proposals, setProposals] = useState<TaskProposal[]>([])
-  const [propLoading, setPropLoading] = useState(false)
-  const [propNote, setPropNote] = useState('')
-  const [propBusy, setPropBusy] = useState('')
+  const proposalDetail = useDetail<{ proposals: TaskProposal[] }>(onAuthLost)
+  const proposals = proposalDetail.data?.proposals ?? []
+  const writable = !businessRestriction(session, 'task.policy') && detail.ready && !change.busy
 
-  const writable = session.writable && !!session.csrf
-
-  async function loadTasks() {
-    setLoading(true)
-    setErr('')
-    try {
-      const res = await api<{ tasks: TaskItem[] }>('ops/tasks')
-      setTasks(res.tasks ?? [])
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setLoading(false)
-    }
+  function loadTasks() {
+    return detail.read(() => api<{ tasks: TaskItem[] }>('ops/tasks'), res =>
+      Array.isArray(res.tasks) && res.tasks.every(t => typeof t?.task_id === 'string' &&
+        (t.tags == null || (Array.isArray(t.tags) && t.tags.every(tag => typeof tag === 'string')))))
   }
 
   useEffect(() => {
@@ -135,8 +293,8 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
       all: tasks.length,
       proposals: tasks.filter((t) => (t.pending_replan_proposals ?? 0) > 0).length,
       replan: tasks.filter((t) => (t.needs_replan_nodes ?? 0) > 0).length,
-      dispatch: tasks.filter((t) => t.dispatch_enabled).length,
-      paused: tasks.filter((t) => t.catalogue_paused || !t.dispatch_enabled).length,
+      dispatch: tasks.filter((t) => t.dispatch_enabled === true && !t.catalogue_paused).length,
+      paused: tasks.filter((t) => t.catalogue_paused || t.dispatch_enabled === false).length,
       ready: tasks.filter((t) => t.solvability?.ready).length,
     }),
     [tasks],
@@ -148,8 +306,8 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
       .filter((t) => {
         if (filter === 'proposals' && !(t.pending_replan_proposals > 0)) return false
         if (filter === 'replan' && !(t.needs_replan_nodes > 0)) return false
-        if (filter === 'dispatch' && !t.dispatch_enabled) return false
-        if (filter === 'paused' && !t.catalogue_paused && t.dispatch_enabled) return false
+        if (filter === 'dispatch' && (t.dispatch_enabled !== true || t.catalogue_paused)) return false
+        if (filter === 'paused' && !t.catalogue_paused && t.dispatch_enabled !== false) return false
         if (filter === 'ready' && !t.solvability?.ready) return false
         if (!q) return true
         return (
@@ -171,68 +329,40 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
   const curPage = Math.min(page, totalPages)
   const slice = filtered.slice((curPage - 1) * pageSize, curPage * pageSize)
 
-  async function updatePolicy(task: TaskItem, body: Record<string, unknown>, msg: string) {
-    if (!writable || busyId) return
-    setBusyId(task.task_id)
-    setErr('')
-    setOk('')
-    try {
-      const updated = await api<Partial<TaskItem>>(
-        `ops/tasks/${encodeURIComponent(task.task_id)}/policy`,
-        body,
-        session.csrf,
-      )
-      setTasks((prev) => prev.map((t) => (t.task_id === task.task_id ? { ...t, ...updated } : t)))
-      setOk(`${task.task_id}：${msg}`)
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusyId('')
-    }
+  function updatePolicy(task: TaskItem, policy: { priority: number } | { dispatch_enabled: boolean }) {
+    if (!writable || !validSegment(task.task_id)) return
+    const priority = 'priority' in policy
+    if (priority && (!validPriority(policy.priority) || policy.priority === task.priority)) return
+    if (!priority && typeof task.dispatch_enabled !== 'boolean') return
+    const summary = priority ? `优先级 ${task.priority} → ${policy.priority}` :
+      policy.dispatch_enabled ? '暂停调度 → 开启调度' : '开启调度 → 暂停调度'
+    const matches = (row?: Partial<TaskItem>) => row?.task_id === task.task_id &&
+      (priority ? row.priority === policy.priority : row.dispatch_enabled === policy.dispatch_enabled)
+    change.review({
+      action: 'task.policy',
+      title: priority ? '调整优先级' : policy.dispatch_enabled ? '开启调度' : '暂停调度',
+      target: task.task_id,
+      preview: <p>{summary}。仅影响该任务的后续派单，其他任务和全站维护状态不变。</p>,
+      before: async () => {
+        const latest = (await loadTasks())?.tasks.find(t => t.task_id === task.task_id)
+        if (!latest || latest.status !== task.status || latest.priority !== task.priority ||
+            latest.dispatch_enabled !== task.dispatch_enabled) return '任务缺失或策略已变化，请核对后重新确认。'
+      },
+      send: () => api<Partial<TaskItem>>(`ops/tasks/${encodeURIComponent(task.task_id)}/policy`, policy, session.csrf),
+      read: loadTasks,
+      receipt: result => matches(result) ? summary : undefined,
+      matches: (_, current) => matches(current.tasks.find(t => t.task_id === task.task_id)),
+    })
   }
 
-  async function openProposals(task: TaskItem) {
+  function openProposals(task: TaskItem) {
+    if (!validSegment(task.task_id)) return
     setProposalTask(task)
-    setProposals([])
-    setPropNote('')
-    setPropLoading(true)
-    setErr('')
-    try {
-      const res = await api<{ proposals?: TaskProposal[] }>(
-        `ops/tasks/${encodeURIComponent(task.task_id)}/proposals?status=PENDING`,
-      )
-      setProposals(Array.isArray(res.proposals) ? res.proposals : [])
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setPropLoading(false)
-    }
-  }
-
-  async function reviewProposal(p: TaskProposal, decision: 'approve' | 'reject') {
-    if (!proposalTask || !writable || propBusy) return
-    setPropBusy(p.proposal_id)
-    setErr('')
-    setOk('')
-    try {
-      await api(
-        `ops/tasks/${encodeURIComponent(proposalTask.task_id)}/proposals/${encodeURIComponent(p.proposal_id)}/review`,
-        { decision, review_note: propNote.trim() || (decision === 'approve' ? '控制台批准' : '控制台驳回') },
-        session.csrf,
-      )
-      setOk(`提案 ${p.proposal_id} 已${decision === 'approve' ? '批准' : '驳回'}`)
-      setProposals((prev) => prev.filter((x) => x.proposal_id !== p.proposal_id))
-      void loadTasks()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setPropBusy('')
-    }
+    proposalDetail.clear()
+    void proposalDetail.read(
+      () => api<{ proposals: TaskProposal[] }>(`ops/tasks/${encodeURIComponent(task.task_id)}/proposals?status=PENDING`),
+      result => Array.isArray(result.proposals) && result.proposals.every(p => typeof p?.proposal_id === 'string'),
+    )
   }
 
   return (
@@ -242,22 +372,24 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
           <h2>
             <ListChecks size={18} />
             任务调度与重拆提案
-            <span className="tag">{filtered.length} / {tasks.length}</span>
+            {detail.data && <span className="tag" role="status">{filtered.length} / {tasks.length}</span>}
           </h2>
-          <button type="button" className="btn sm" onClick={() => void loadTasks()} disabled={loading}>
+          <button type="button" className="btn sm" onClick={() => void loadTasks()} disabled={loading || change.busy}>
             <RefreshCw size={14} className={loading ? 'rotate' : ''} /> 刷新任务
           </button>
         </div>
 
-        {err && <div className="wb-sub-banner" role="alert" style={{ marginBottom: 12 }}>{err}</div>}
-        {ok && <div className="wb-sub-banner ok" role="status" style={{ marginBottom: 12 }}>{ok}</div>}
+        <DetailStatus source="任务列表" detail={detail} session={session} action="task.policy" />
+        <p className="wb-guide">优先级范围 1–100。目录暂停仅供查看。请在用户站对应任务的工作台调整策略或使用具名账号独立审核提案。</p>
+        {change.feedback}
 
         <div className="wb-toolbar">
           <label className="search">
             <Search size={16} />
             <input
               type="search"
-              placeholder="搜索任务 ID / 模块 / Owner / 标签"
+              aria-label="本地筛选已加载任务，按任务 ID、模块、负责人或标签查找"
+              placeholder="本地筛选任务 / 模块 / 负责人 / 标签"
               value={search}
               onChange={(e) => {
                 setSearch(e.target.value)
@@ -292,12 +424,12 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
           </div>
         </div>
 
-        {loading && !tasks.length ? (
+        {detail.error && !detail.data ? null : !detail.data ? (
           <div className="empty">正在加载任务列表…</div>
         ) : slice.length ? (
           <>
             <div className="table-scroll">
-              <table className="data-table">
+              <table className="data-table" aria-label="任务调度与提案">
                 <thead>
                   <tr>
                     <th>任务 / 模块</th>
@@ -310,7 +442,6 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                 </thead>
                 <tbody>
                   {slice.map((t) => {
-                    const busy = busyId === t.task_id
                     return (
                       <tr key={t.task_id}>
                         <td>
@@ -323,18 +454,18 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                             <span className={`tag ${t.status === 'ACTIVE' ? 'ok' : t.status === 'FAILED' ? 'bad' : ''}`}>
                               {t.status}
                             </span>
-                            <span className={`tag ${t.dispatch_enabled ? 'ok' : 'bad'}`}>
-                              {t.dispatch_enabled ? '调度开启' : '调度暂停'}
+                            <span className={`tag ${t.dispatch_enabled === true ? 'ok' : t.dispatch_enabled === false ? 'bad' : ''}`}>
+                              {t.dispatch_enabled === true ? '调度开启' : t.dispatch_enabled === false ? '调度暂停' : '调度未知'}
                             </span>
                             {t.catalogue_paused && <span className="tag">目录暂停</span>}
                             {t.solvability?.ready && <span className="tag ok">可解</span>}
                           </div>
                         </td>
-                        <td className="numeric">{t.priority}</td>
+                        <td className="numeric">{t.priority ?? '—'}</td>
                         <td className="numeric">
-                          {t.verified_leaves} / {t.total_leaves}
+                          {t.verified_leaves ?? '—'} / {t.total_leaves ?? '—'}
                           <span className="wb-cell-sub">
-                            开放 {t.open_nodes} · 租约 {t.leased_nodes}
+                            开放 {t.open_nodes ?? '—'} · 租约 {t.leased_nodes ?? '—'}
                           </span>
                         </td>
                         <td className="numeric">
@@ -344,12 +475,13 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                               <button
                                 type="button"
                                 className="btn sm primary"
+                                disabled={!validSegment(t.task_id)}
                                 onClick={() => void openProposals(t)}
                               >
-                                <GitPullRequest size={13} /> 审批 ({t.pending_replan_proposals})
+                                <GitPullRequest size={13} /> 查看提案 ({t.pending_replan_proposals})
                               </button>
                             ) : (
-                              <span className="subtle">0</span>
+                              <span className="subtle">{t.pending_replan_proposals === 0 ? '0' : '—'}</span>
                             )}
                           </div>
                         </td>
@@ -358,35 +490,15 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                             <button
                               type="button"
                               className="btn sm"
-                              disabled={!writable || busy}
-                              onClick={() =>
-                                void updatePolicy(
-                                  t,
-                                  { dispatch_enabled: !t.dispatch_enabled },
-                                  t.dispatch_enabled ? '已暂停调度' : '已开启调度',
-                                )
-                              }
+                              disabled={!writable || !validSegment(t.task_id) || typeof t.dispatch_enabled !== 'boolean'}
+                              onClick={() => updatePolicy(t, { dispatch_enabled: !t.dispatch_enabled })}
                             >
                               {t.dispatch_enabled ? '暂停调度' : '开启调度'}
                             </button>
                             <button
                               type="button"
                               className="btn sm"
-                              disabled={!writable || busy}
-                              onClick={() =>
-                                void updatePolicy(
-                                  t,
-                                  { catalogue_paused: !t.catalogue_paused },
-                                  t.catalogue_paused ? '已恢复目录' : '已暂停目录',
-                                )
-                              }
-                            >
-                              {t.catalogue_paused ? '恢复目录' : '暂停目录'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn sm"
-                              disabled={!writable || busy}
+                              disabled={!writable || !validSegment(t.task_id) || !Number.isSafeInteger(t.priority)}
                               onClick={() => {
                                 setPriorityTarget(t)
                                 setPriorityDraft(String(t.priority))
@@ -422,7 +534,7 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             )}
           </>
         ) : (
-          <div className="empty">没有匹配的任务</div>
+          <div className="empty">{tasks.length ? '已加载的任务中没有匹配项' : '本次读取未返回任务'}</div>
         )}
       </section>
 
@@ -433,18 +545,19 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             onSubmit={async (e) => {
               e.preventDefault()
               const n = Number(priorityDraft)
-              if (!Number.isInteger(n) || n < 0 || n > 1000) return
+              if (!validPriority(n) || n === priorityTarget.priority) return
               const target = priorityTarget
               setPriorityTarget(null)
-              await updatePolicy(target, { priority: n }, `优先级已设为 ${n}`)
+              updatePolicy(target, { priority: n })
             }}
           >
             <label className="wb-field">
-              <span>优先级（0 - 1000，数值越大越优先）</span>
+              <span>优先级（整数 1–100，当前为 {priorityTarget.priority}）</span>
               <input
                 type="number"
-                min={0}
-                max={1000}
+                min={1}
+                max={100}
+                step={1}
                 required
                 value={priorityDraft}
                 onChange={(e) => setPriorityDraft(e.target.value)}
@@ -454,8 +567,8 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               <button type="button" className="btn" onClick={() => setPriorityTarget(null)}>
                 取消
               </button>
-              <button type="submit" className="btn primary">
-                保存优先级
+              <button type="submit" className="btn primary" disabled={!writable || !validPriority(Number(priorityDraft)) || Number(priorityDraft) === priorityTarget.priority}>
+                预览变更
               </button>
             </div>
           </form>
@@ -463,17 +576,12 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
       )}
 
       {proposalTask && (
-        <ModalDialog title={`待审批重拆提案 · ${proposalTask.task_id}`} large onClose={() => setProposalTask(null)}>
-          <label className="wb-field">
-            <span>审批备注（可选，将随批准/驳回提交至 Host）</span>
-            <input
-              type="text"
-              placeholder="例如：拆分粒度合理，批准执行"
-              value={propNote}
-              onChange={(e) => setPropNote(e.target.value)}
-            />
-          </label>
-          {propLoading ? (
+        <ModalDialog title={`待审重拆提案 · ${proposalTask.task_id}`} large onClose={() => { proposalDetail.clear(); setProposalTask(null) }}>
+          <p className="subtle">控制台使用共享身份，仅供查看。请由具备该任务管理权限且非提案人的成员登录用户站，进入对应任务的工作台审核。驳回时需填写理由。</p>
+          <button type="button" className="btn sm" disabled={proposalDetail.loading} onClick={() => openProposals(proposalTask)}>重新读取提案</button>
+          {proposalDetail.error ? (
+            <div className="wb-sub-banner" role="alert">{proposalDetail.error}</div>
+          ) : proposalDetail.loading ? (
             <div className="empty">正在读取提案列表…</div>
           ) : proposals.length ? (
             <div className="stack">
@@ -491,24 +599,7 @@ export function TasksPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                         {fmtTime(p.created_at)}
                       </span>
                     </div>
-                    <div className="wb-actions">
-                      <button
-                        type="button"
-                        className="btn sm primary"
-                        disabled={!writable || propBusy === p.proposal_id}
-                        onClick={() => void reviewProposal(p, 'approve')}
-                      >
-                        <Check size={13} /> 批准
-                      </button>
-                      <button
-                        type="button"
-                        className="btn sm danger"
-                        disabled={!writable || propBusy === p.proposal_id}
-                        onClick={() => void reviewProposal(p, 'reject')}
-                      >
-                        驳回
-                      </button>
-                    </div>
+                    <span className="tag">{p.status || '待审批'}</span>
                   </div>
                   {(p.rationale || p.reason || p.summary) && (
                     <p className="subtle">{String(p.rationale || p.reason || p.summary)}</p>
@@ -531,12 +622,12 @@ const SETTING_LABELS: Record<string, string> = {
   planner_can_create_tasks: '成员 Planner 建题权限',
 }
 
-export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
-  const [data, setData] = useState<OpsConfigData | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState('')
-  const [ok, setOk] = useState('')
-  const [busy, setBusy] = useState(false)
+export function ConfigPage(props: PageProps) {
+  const { session, onAuthLost } = props
+  const detail = useDetail<OpsConfigData>(onAuthLost)
+  const { data, loading } = detail
+  const change = useChange(props)
+  const { busy } = change
 
   // Publish notice form
   const [audience, setAudience] = useState<'human' | 'agent'>('human')
@@ -548,146 +639,155 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
   const [expiresAt, setExpiresAt] = useState('')
   const [deadline, setDeadline] = useState('')
   const [body, setBody] = useState('')
-  const reqKeyRef = useRef('')
-
-  const writable = session.writable && !!session.csrf
+  const keys = useRef(new Map<string, string>())
   const scheduling = action !== 'inform'
+  const publishAction = scheduling ? 'notice.schedule' : 'notice.publish'
+  const writable = (operation: BusinessAction) => !businessRestriction(session, operation) && detail.ready && !busy
+  const localPreview = !!businessRestriction(session, publishAction)
 
   useEffect(() => {
     if (scheduling && audience !== 'agent') setAudience('agent')
     if (audience !== 'human' && isPublic) setIsPublic(false)
   }, [scheduling, audience, isPublic])
 
-  async function loadConfig() {
-    setLoading(true)
-    setErr('')
-    try {
-      setData(await api<OpsConfigData>('ops/config'))
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setLoading(false)
-    }
+  function loadConfig() {
+    return detail.read(() => api<OpsConfigData>('ops/config'), result =>
+      !!result.settings && typeof result.settings === 'object' && !Array.isArray(result.settings) &&
+      Array.isArray(result.deployment) && result.deployment.every(row => typeof row?.label === 'string') &&
+      (session.mode === 'demo' || [result.site_notices, result.broadcast_notices].every(rows =>
+        Array.isArray(rows) && rows.every(n => validVersion(n?.id) && n.id > 0 && typeof n.body === 'string'))))
   }
 
   useEffect(() => {
     void loadConfig()
   }, [])
 
-  const mergedNotices = useMemo(() => {
-    const byId = new Map<number, NoticeItem>()
-    for (const n of data?.broadcast_notices ?? []) {
-      if (typeof n.id === 'number') byId.set(n.id, n)
-    }
-    for (const n of data?.site_notices ?? []) {
-      if (typeof n.id === 'number' && !byId.has(n.id)) byId.set(n.id, { action: 'inform', ...n })
-    }
-    return [...byId.values()].sort((a, b) => b.id - a.id)
-  }, [data])
+  const mergedNotices = useMemo(() => mergeNotices(data), [data])
+  const payload = noticePayload({ audience, isPublic, level, action, taskId, startsAt, expiresAt, deadline, body })
+  const issue = validateNotice(payload)
 
-  async function publishNotice(e: FormEvent) {
+  function publishNotice(e: FormEvent) {
     e.preventDefault()
-    if (!writable || busy) return
-    const text = body.trim()
-    if (!text) return
-    if (action === 'focus' && !taskId.trim()) {
-      setErr('focus 模式必须填写目标任务 ID')
-      return
-    }
-    if (!reqKeyRef.current) reqKeyRef.current = `ops-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-    setBusy(true)
-    setErr('')
-    setOk('')
-    try {
-      await api(
-        'ops/notices',
-        {
-          audience,
-          public: audience === 'human' ? isPublic : false,
-          level,
-          action,
-          task_id: action === 'focus' ? taskId.trim() : null,
-          starts_at: fromDateTimeLocal(startsAt),
-          expires_at: fromDateTimeLocal(expiresAt),
-          deadline: action === 'focus' || action === 'pause' ? fromDateTimeLocal(deadline) : null,
-          body: text,
-          request_key: reqKeyRef.current,
-        },
-        session.csrf,
-      )
-      reqKeyRef.current = ''
-      setBody('')
-      setTaskId('')
-      setStartsAt('')
-      setExpiresAt('')
-      setDeadline('')
-      setAction('inform')
-      setOk('公告 / 调度广播已发布')
-      await loadConfig()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusy(false)
-    }
+    if (busy || issue || (!localPreview && !writable(publishAction))) return
+    const key = localPreview ? '' : noticeKey(keys.current, payload)
+    const scope = payload.audience === 'agent' ? '所有已接入智能体' : payload.public ? '全体成员及匿名访客' : '全体登录成员'
+    const schedule = data?.schedule
+    const title = { inform: '发布公告', normal: '恢复正常调度', pause: '发布暂停接单广播', focus: '发布聚焦广播' }[action]
+    const matchesDraft = (n: NoticeItem) => matchesNotice(n, payload, key)
+    change.review({
+      action: publishAction,
+      title, target: scope,
+      preview: <>
+        <dl className="wb-kv">
+          <dt>级别与动作</dt><dd>{level} · {action}{payload.task_id && ' · ' + payload.task_id}</dd>
+          <dt>生效时间</dt><dd>{startsAt ? fmtTime(payload.starts_at) : '立即'}</dd>
+          <dt>过期时间</dt><dd>{expiresAt ? fmtTime(payload.expires_at) : '未指定'}</dd>
+          {(action === 'pause' || action === 'focus') &&
+            <><dt>交接截止</dt><dd>{deadline ? fmtTime(payload.deadline) : action === 'pause' ? '默认生效后 5 分钟，最晚至过期时间' : '未指定'}</dd></>}
+        </dl>
+        {scheduling && <p>当前调度 {schedule?.mode || '未知'} · 第 {schedule?.generation ?? '—'} 代。
+          {action === 'pause' ? '所有智能体将暂停领取新任务，现有租约可能缩短至交接截止。发布 normal 广播可恢复常规调度。'
+            : action === 'focus' ? '所有智能体将聚焦指定任务。指定截止时间可能缩短其他任务租约。发布 normal 广播可恢复常规调度。' : '将结束现有暂停或聚焦策略。'}
+        </p>}
+        <div className="wb-preview">{payload.body}</div>
+      </>,
+      before: async () => {
+        const current = await loadConfig()
+        if (!current) return '未能核对公告与调度状态。'
+        if (scheduling && (!schedule?.mode || !validVersion(schedule.generation) ||
+            current.schedule?.generation !== schedule.generation || current.schedule?.mode !== schedule.mode ||
+            current.schedule?.task_id !== schedule.task_id || current.schedule?.deadline !== schedule.deadline ||
+            current.schedule?.starts_at !== schedule.starts_at || current.schedule?.expires_at !== schedule.expires_at)) {
+          return '调度状态已变化，请重新确认。'
+        }
+        const previous = mergeNotices(current).find(n => n.request_key === key)
+        if (previous) return `已查到同一请求的公告 #${previous.id}，请核对公告记录。`
+        return validateNotice(payload) || undefined
+      },
+      send: () => api<NoticeItem & { request_key: string }>('ops/notices', { ...payload, request_key: key }, session.csrf),
+      read: loadConfig,
+      receipt: n => validVersion(n.id) && n.id > 0 && n.request_key === key && matchesDraft(n) ? `Host 已返回公告 #${n.id}` : undefined,
+      matches: (n, current) => mergeNotices(current).some(row => row.id === n.id && matchesDraft(row) &&
+        row.starts_at === n.starts_at && row.deadline === n.deadline),
+      done: () => {
+        keys.current.delete(JSON.stringify(payload))
+        setBody('')
+        setTaskId('')
+        setStartsAt('')
+        setExpiresAt('')
+        setDeadline('')
+        setAction('inform')
+        setIsPublic(false)
+        setLevel('info')
+        setAudience('human')
+      },
+    })
   }
 
-  async function revokeNotice(id: number) {
-    if (!writable || busy) return
-    if (!window.confirm(`确认撤销公告 #${id}？撤销后成员与访客将不再看到。`)) return
-    setBusy(true)
-    setErr('')
-    setOk('')
-    try {
-      await api('ops/notices/revoke', { notice_id: id }, session.csrf)
-      setOk(`公告 #${id} 已撤销`)
-      await loadConfig()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusy(false)
-    }
+  function revokeNotice(notice: NoticeItem) {
+    if (!writable('notice.revoke') || notice.revoked_at || notice.action !== 'inform') return
+    const id = notice.id
+    const scope = notice.audience === 'agent' ? '智能体' : notice.public ? '全体成员及匿名访客' : '全体登录成员'
+    change.review({
+      action: 'notice.revoke',
+      title: '撤销公告', target: `#${id} · ${scope}`,
+      preview: <><p>撤销后不再展示这条公告，无法恢复。</p><div className="wb-preview">{notice.body}</div></>,
+      before: async () => {
+        const row = mergeNotices(await loadConfig() ?? null).find(n => n.id === id)
+        if (!row || row.revoked_at || row.body !== notice.body || row.action !== notice.action ||
+          row.audience !== notice.audience || row.public !== notice.public || row.starts_at !== notice.starts_at ||
+          row.expires_at !== notice.expires_at || (row.expires_at && row.expires_at <= Date.now() / 1000)) {
+          return '该公告已变化、已失效或无法读取。'
+        }
+      },
+      send: () => api<{ revoked: number }>('ops/notices/revoke', { notice_id: id }, session.csrf),
+      read: loadConfig,
+      receipt: res => res.revoked === id ? 'Host 已返回撤销回执' : undefined,
+      matches: (_, current) => mergeNotices(current).some(n => n.id === id && !!n.revoked_at),
+    })
   }
 
-  async function saveSetting(key: string, expected: unknown, value: unknown) {
-    if (!writable || busy) return
-    setBusy(true)
-    setErr('')
-    setOk('')
-    try {
-      await api('ops/settings', { key, expected, value }, session.csrf)
-      setOk(`设置 ${SETTING_LABELS[key] || key} 已更新`)
-      await loadConfig()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-      await loadConfig()
-    } finally {
-      setBusy(false)
-    }
+  function saveSetting(key: string, value: boolean | null) {
+    const entry = data?.settings[key]
+    if (!writable('setting.update') || !editableSetting(key, entry) || (value === null && !entry.overridden)) return
+    const next = value ?? entry.startup
+    const expected = entry.version
+    change.review({
+      action: 'setting.update',
+      title: value === null ? '恢复启动默认' : '变更建题权限', target: SETTING_LABELS[key],
+      preview: <p>作用于全部成员 Planner。版本 v{expected}，{entry.value ? '开启' : '关闭'} → {next ? '开启' : '关闭'}。</p>,
+      before: async () => {
+        const fresh = (await loadConfig())?.settings[key]
+        if (!editableSetting(key, fresh) || fresh.version !== expected || fresh.value !== entry.value ||
+          fresh.startup !== entry.startup || fresh.overridden !== entry.overridden) return '设置或版本已变化，请核对后重新确认。'
+      },
+      send: () => api<SettingEntry>('ops/settings', { key, expected, value }, session.csrf),
+      read: loadConfig,
+      receipt: res => editableSetting(key, res) && res.version > expected && res.value === next && res.overridden === (value !== null)
+        ? `Host 返回 v${res.version}，${next ? '开启' : '关闭'}` : undefined,
+      matches: (res, current) => {
+        const row = current.settings[key]
+        return editableSetting(key, row) && row.version === res.version && row.value === next && row.overridden === res.overridden
+      },
+    })
   }
 
-  async function reloadTiers() {
-    if (!writable || busy) return
-    setBusy(true)
-    setErr('')
-    setOk('')
-    try {
-      await api('ops/model-tiers/reload', {}, session.csrf)
-      setOk('模型分层配置已触发热重载')
-      await loadConfig()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusy(false)
-    }
+  function reloadTiers() {
+    const tier = data?.tier_reload
+    if (!writable('tiers.reload') || !tier || !canReload(tier)) return
+    change.review({
+      action: 'tiers.reload',
+      title: '热重载分层', target: `当前 Host 进程 · 文件覆盖 v${tier.version}`,
+      preview: <p>重新读取已配置的模型分层文件。全局及成员规则可能改变后续任务的模型资格，其他进程需单独核对。</p>,
+      before: async () => {
+        const fresh = (await loadConfig())?.tier_reload
+        if (!fresh || !canReload(fresh) || fresh.version !== tier.version || fresh.digest !== tier.digest) return '重载条件或文件版本已变化，请重新核对。'
+      },
+      send: () => api<{ version: number; digest: string }>('ops/model-tiers/reload', {}, session.csrf),
+      read: loadConfig,
+      receipt: res => validVersion(res.version) && res.version > (tier.version ?? 0) && !!res.digest ? `Host 返回版本 v${res.version}` : undefined,
+      matches: (res, current) => current.tier_reload?.version === res.version && current.tier_reload.digest === res.digest,
+    })
   }
 
   const settingEntries = Object.entries(data?.settings ?? {}).filter(
@@ -696,8 +796,7 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
 
   return (
     <div className="stack">
-      {err && <div className="wb-sub-banner" role="alert">{err}</div>}
-      {ok && <div className="wb-sub-banner ok" role="status">{ok}</div>}
+      {change.feedback}
 
       <section className="panel">
         <div className="panel-head">
@@ -706,26 +805,27 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             站点公告与智能体调度广播
           </h2>
           <div className="row">
-            {data?.schedule && (
+            {data?.schedule?.mode && validVersion(data.schedule.generation) ? (
               <span className="tag ok">
                 当前调度：{data.schedule.mode} · 代次 #{data.schedule.generation}
                 {data.schedule.task_id ? ` · ${data.schedule.task_id}` : ''}
               </span>
-            )}
-            <button type="button" className="btn sm" onClick={() => void loadConfig()} disabled={loading}>
+            ) : <span className="tag">当前调度未知</span>}
+            <button type="button" className="btn sm" onClick={() => void loadConfig()} disabled={loading || busy}>
               <RefreshCw size={14} className={loading ? 'rotate' : ''} /> 刷新
             </button>
           </div>
         </div>
 
+        <DetailStatus source="配置与公告（调度取自概览缓存）" detail={detail} session={session} action={publishAction} />
+        {localPreview && <p className="wb-guide">可在本页预览受众、时间和影响。草稿不会发送或保存，离开页面后清除。撤销、设置变更与重载也需分别授权。</p>}
         <form className="wb-form-grid" onSubmit={(e) => void publishNotice(e)}>
           <label className="wb-field">
             <span>受众</span>
             <select
               value={audience}
-              disabled={scheduling || !writable}
+              disabled={scheduling || busy}
               onChange={(e) => {
-                reqKeyRef.current = ''
                 setAudience(e.target.value as 'human' | 'agent')
               }}
             >
@@ -737,9 +837,8 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             <span>级别</span>
             <select
               value={level}
-              disabled={!writable}
+              disabled={busy}
               onChange={(e) => {
-                reqKeyRef.current = ''
                 setLevel(e.target.value as 'info' | 'warning' | 'critical')
               }}
             >
@@ -752,9 +851,8 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             <span>动作</span>
             <select
               value={action}
-              disabled={!writable}
+              disabled={busy}
               onChange={(e) => {
-                reqKeyRef.current = ''
                 setAction(e.target.value as 'inform' | 'normal' | 'focus' | 'pause')
               }}
             >
@@ -768,12 +866,12 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             <span>目标任务 ID（仅 focus）</span>
             <input
               type="text"
+              maxLength={128}
               placeholder="例如 task-xxx"
-              disabled={action !== 'focus' || !writable}
+              disabled={action !== 'focus' || busy}
               required={action === 'focus'}
               value={taskId}
               onChange={(e) => {
-                reqKeyRef.current = ''
                 setTaskId(e.target.value)
               }}
             />
@@ -782,28 +880,32 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             <span>生效时间（可选）</span>
             <input
               type="datetime-local"
-              disabled={!writable}
+              disabled={busy}
               value={startsAt}
               onChange={(e) => setStartsAt(e.target.value)}
             />
           </label>
           <label className="wb-field">
-            <span>{action === 'focus' || action === 'pause' ? '交接截止 / 过期时间（可选）' : '过期时间（可选）'}</span>
+            <span>过期时间（可选）</span>
             <input
               type="datetime-local"
-              disabled={!writable}
-              value={action === 'focus' || action === 'pause' ? deadline : expiresAt}
-              onChange={(e) =>
-                action === 'focus' || action === 'pause' ? setDeadline(e.target.value) : setExpiresAt(e.target.value)
-              }
+              disabled={busy}
+              value={expiresAt}
+              onChange={(e) => setExpiresAt(e.target.value)}
             />
           </label>
+          {(action === 'focus' || action === 'pause') && (
+            <label className="wb-field">
+              <span>交接截止时间（可选）</span>
+              <input type="datetime-local" disabled={busy} value={deadline} onChange={e => setDeadline(e.target.value)} />
+            </label>
+          )}
           <div className="wide">
             <label className="wb-check">
               <input
                 type="checkbox"
                 checked={isPublic}
-                disabled={audience !== 'human' || !writable}
+                disabled={audience !== 'human' || busy}
                 onChange={(e) => setIsPublic(e.target.checked)}
               />
               匿名访客可见（仅成员站点公告生效）
@@ -814,24 +916,24 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             <textarea
               required
               maxLength={4096}
-              disabled={!writable}
+              disabled={busy}
               placeholder="输入向成员或智能体发布的公告/调度说明…"
               value={body}
               onChange={(e) => {
-                reqKeyRef.current = ''
                 setBody(e.target.value)
               }}
             />
           </label>
+          {issue && body.trim() && <div className="wide wb-sub-banner" role="alert">{issue}</div>}
           <div className="wide row">
-            <button type="submit" className="btn primary" disabled={!writable || busy || !body.trim()}>
-              {busy ? '提交中…' : '发布公告'}
+            <button type="submit" className="btn primary" disabled={busy || !!issue || (!localPreview && !writable(publishAction))}>
+              {scheduling ? '预览调度广播' : '预览公告'}
             </button>
           </div>
         </form>
 
         <div className="table-scroll" style={{ marginTop: 20 }}>
-          <table className="data-table">
+          <table className="data-table" aria-label="最近公告与调度广播">
             <thead>
               <tr>
                 <th>ID</th>
@@ -847,7 +949,8 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                 const now = Date.now() / 1000
                 const revoked = Boolean(n.revoked_at)
                 const expired = Boolean(n.expires_at && n.expires_at <= now)
-                const isInform = (n.action ?? 'inform') === 'inform'
+                const future = n.starts_at != null && n.starts_at > now
+                const isInform = n.action === 'inform'
                 const canRevoke = isInform && !revoked && !expired
                 return (
                   <tr key={n.id}>
@@ -855,28 +958,30 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                     <td>
                       <div className="wb-tags">
                         <span className={`tag ${n.level === 'critical' ? 'bad' : 'ok'}`}>{n.level || 'info'}</span>
-                        <span className="tag">{n.audience === 'agent' ? '智能体' : '成员'}</span>
-                        <code className="subtle">{n.action || 'inform'}</code>
+                        <span className="tag">{n.audience === 'agent' ? '智能体' : n.audience === 'human' ? n.public ? '成员与访客' : '成员' : '受众未知'}</span>
+                        <code className="subtle">{n.action || '动作未知'}</code>
                       </div>
                     </td>
                     <td className="wb-wrap">
                       {n.body}
-                      <span className="wb-cell-sub">生效 {fmtTime(n.starts_at || n.created_at)}</span>
+                      <span className="wb-cell-sub">生效 {fmtTime(n.starts_at ?? n.created_at)} · 过期 {fmtTime(n.expires_at)}</span>
+                      {n.task_id && <span className="wb-cell-sub">目标 {n.task_id}</span>}
+                      {n.deadline && <span className="wb-cell-sub">交接截止 {fmtTime(n.deadline)}</span>}
                     </td>
                     <td className="numeric">
                       {n.delivered != null && n.acknowledged != null ? `${n.delivered} / ${n.acknowledged}` : '—'}
                     </td>
                     <td>
                       <span className={`tag ${revoked || expired ? '' : 'ok'}`}>
-                        {revoked ? '已撤销' : expired ? '已过期' : '生效中'}
+                        {revoked ? '已撤销' : expired ? '已过期' : future ? '待生效' : isInform ? '生效中' : data?.schedule?.generation === n.id ? '当前调度' : '调度记录'}
                       </span>
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <button
                         type="button"
                         className="btn sm danger"
-                        disabled={!writable || !canRevoke || busy}
-                        onClick={() => void revokeNotice(n.id)}
+                        disabled={!writable('notice.revoke') || !canRevoke}
+                        onClick={() => revokeNotice(n)}
                       >
                         撤销
                       </button>
@@ -886,7 +991,7 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               })}
             </tbody>
           </table>
-          {!mergedNotices.length && <div className="empty">暂无公告记录</div>}
+          {data && !mergedNotices.length && <div className="empty">本次读取未返回公告记录</div>}
         </div>
       </section>
 
@@ -897,42 +1002,42 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               <Settings2 size={18} />
               运行时设置（CAS 版本锁）
             </h2>
-            <span className="tag">{data?.persistent ? '持久化生效' : '本次运行生效'}</span>
+            {data && <span className="tag">{data.persistent ? '持久化生效' : '本次运行生效'}</span>}
           </div>
           {settingEntries.length ? (
             <div className="stack">
               {settingEntries.map(([key, entry]) => {
-                const isBool = typeof entry.value === 'boolean' || typeof entry.startup === 'boolean'
-                const expected = typeof entry.version === 'number' ? entry.version : entry.value
+                const supported = editableSetting(key, entry)
                 return (
                   <div className="wb-setting-card" key={key}>
                     <div className="wb-setting-head">
                       <div>
-                        <strong>{SETTING_LABELS[key] || key}</strong>
+                        <strong>{key === 'planner_can_create_tasks' ? SETTING_LABELS[key] : key}</strong>
                         <span className="wb-cell-sub">
-                          <code>{key}</code> · 版本 v{entry.version ?? '—'} · 启动默认 {String(entry.startup)}
+                          <code>{key}</code> · 版本 v{entry.version ?? '—'} · 启动默认 {typeof entry.startup === 'boolean' ? String(entry.startup) : '—'}
                           {entry.overridden ? '（已覆盖）' : ''}
                         </span>
                       </div>
-                      <span className={`tag ${entry.value ? 'ok' : ''}`}>{String(entry.value)}</span>
+                      <span className={`tag ${entry.value === true ? 'ok' : ''}`}>{typeof entry.value === 'boolean' ? String(entry.value) : '复杂设置'}</span>
                     </div>
                     <div className="wb-actions">
-                      {isBool && (
+                      {!supported && <span className="subtle">仅供查看，缺少有效版本或类型不受支持</span>}
+                      {supported && (
                         <button
                           type="button"
                           className="btn sm primary"
-                          disabled={!writable || busy}
-                          onClick={() => void saveSetting(key, expected, !entry.value)}
+                          disabled={!writable('setting.update')}
+                          onClick={() => void saveSetting(key, !entry.value)}
                         >
                           切换为 {entry.value ? '关闭' : '开启'}
                         </button>
                       )}
-                      {entry.overridden && (
+                      {supported && entry.overridden && (
                         <button
                           type="button"
                           className="btn sm"
-                          disabled={!writable || busy}
-                          onClick={() => void saveSetting(key, expected, null)}
+                          disabled={!writable('setting.update')}
+                          onClick={() => void saveSetting(key, null)}
                         >
                           恢复启动默认
                         </button>
@@ -952,19 +1057,20 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                 <div>
                   <strong>模型分层覆盖（Model Tiers）</strong>
                   <span className="wb-cell-sub">
-                    版本 v{data.tier_reload.version ?? '—'} · 全局规则 {data.tier_reload.global_rule_count ?? 0} ·
-                    成员规则 {data.tier_reload.member_rule_count ?? 0}
+                    版本 v{data.tier_reload.version ?? '—'} · 全局规则 {data.tier_reload.global_rule_count ?? '—'} ·
+                    成员规则 {data.tier_reload.member_rule_count ?? '—'}
                   </span>
                 </div>
                 <button
                   type="button"
                   className="btn sm"
-                  disabled={!writable || busy || data.tier_reload.supported === false}
+                  disabled={!writable('tiers.reload') || !canReload(data.tier_reload)}
                   onClick={() => void reloadTiers()}
                 >
                   热重载分层
                 </button>
               </div>
+              {!canReload(data.tier_reload) && <span className="subtle">分层文件未就绪或版本未知，暂不可重载。</span>}
               {data.tier_reload.digest && <code className="subtle">digest: {data.tier_reload.digest.slice(0, 24)}…</code>}
             </div>
           )}
@@ -976,11 +1082,11 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               <Settings2 size={18} />
               Host 部署配置明细
             </h2>
-            <span className="tag">{data?.deployment.length ?? 0} 项</span>
+            {data && <span className="tag">{data.deployment.length} 项</span>}
           </div>
           {data?.deployment.length ? (
             <div className="table-scroll">
-              <table className="data-table">
+              <table className="data-table" aria-label="部署配置明细">
                 <thead>
                   <tr>
                     <th>配置项</th>
@@ -1013,255 +1119,250 @@ export function ConfigPage({ session, onAuthLost, onRefreshAll }: PageProps) {
 const PRIMARY_ROLES = ['prover', 'planner', 'admin']
 const VERIFIER_ROLES = ['verifier', 'draft_verifier', 'trusted_verifier']
 
-export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
+export function AccessPage(props: PageProps) {
+  const { session, onAuthLost } = props
   const [tab, setTab] = useState<'tokens' | 'github'>('tokens')
-  const [tokens, setTokens] = useState<TokenRow[]>([])
-  const [github, setGithub] = useState<GithubData | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [err, setErr] = useState('')
-  const [ok, setOk] = useState('')
+  const tokenDetail = useDetail<{ tokens: TokenRow[] }>(onAuthLost)
+  const team = useDetail<GithubData & { query: string; page: number }>(onAuthLost)
+  const detail = tab === 'tokens' ? tokenDetail : team
+  const tokens = tokenDetail.data?.tokens ?? []
+  const github = team.data
   const [search, setSearch] = useState('')
+  const [query, setQuery] = useState('')
+  const [memberPage, setMemberPage] = useState(1)
   const [activeOnly, setActiveOnly] = useState(true)
   const [page, setPage] = useState(1)
-  const [busyKey, setBusyKey] = useState('')
-
-  // GitHub role modal
+  const change = useChange(props)
   const [editing, setEditing] = useState<GithubMember | null>(null)
   const [primaryRole, setPrimaryRole] = useState('')
   const [verifierRole, setVerifierRole] = useState('')
+  const draftTarget = useRef<number | undefined>(undefined)
+  const remote = github?.remote_search === true
+  const pendingSearch = remote && query.trim() !== github.query
+  const adminCount = adminCountOf(github)
+  const writable = (action: BusinessAction) => !businessRestriction(session, action) && detail.ready &&
+    !change.busy && (tab !== 'github' || !pendingSearch)
+  const currentRoles = parseRoles(editing?.roles)
+  const nextRoles = [primaryRole, verifierRole].filter(Boolean)
+  const demotionBlocked = currentRoles.includes('admin') && !nextRoles.includes('admin') && (adminCount ?? 0) <= 1
 
-  const writable = session.writable && !!session.csrf
-
-  async function loadAll() {
-    setLoading(true)
-    setErr('')
-    try {
-      const [tokRes, ghRes] = await Promise.all([
-        api<{ tokens: TokenRow[] }>('ops/tokens'),
-        api<GithubData>('ops/github'),
-      ])
-      setTokens(tokRes.tokens ?? [])
-      setGithub(ghRes)
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setLoading(false)
-    }
+  function loadTokens() {
+    return tokenDetail.read(() => api<{ tokens: TokenRow[] }>('ops/tokens'),
+      res => Array.isArray(res.tokens) && res.tokens.every(t => typeof t?.member_id === 'string' && !!readRoles(t.roles) &&
+        [t.token_hint, t.participant_worker_id, t.label].every(v => v == null || typeof v === 'string')))
   }
 
-  useEffect(() => {
-    void loadAll()
-  }, [])
+  function loadGithub(q = query.trim(), pageNumber = 1) {
+    return team.read(async () => {
+      const result = await api<GithubData>(githubPath(q, pageNumber))
+      return { ...result, query: q, page: pageNumber }
+    }, res => Array.isArray(res.members) && validVersion(res.total) &&
+      res.members.every(m => validVersion(m?.github_id) && m.github_id > 0 && typeof m.member_id === 'string' &&
+        typeof m.login === 'string' && !!readRoles(m.roles)))
+  }
+
+  function refresh() {
+    if (tab === 'tokens') void loadTokens()
+    else void loadGithub(query.trim(), remote && !pendingSearch ? github.page : 1)
+  }
+
+  function selectTab(next: 'tokens' | 'github') {
+    if (change.busy || next === tab) return
+    change.clear()
+    setTab(next)
+    if (next === 'github') void loadGithub(query.trim(), remote && !pendingSearch ? github.page : 1)
+    else void loadTokens()
+  }
+
+  useEffect(() => { void loadTokens() }, [])
 
   const needle = search.trim().toLowerCase()
+  const filteredTokens = useMemo(() => tokens.filter(t =>
+    (!activeOnly || t.active) && (!needle || [t.member_id, t.participant_worker_id, t.token_hint, t.label, ...tokenRoles(t)]
+      .some(value => value?.toLowerCase().includes(needle)))), [tokens, activeOnly, needle])
 
-  const filteredTokens = useMemo(
-    () =>
-      tokens.filter((t) => {
-        if (activeOnly && !t.active) return false
-        if (!needle) return true
-        return (
-          t.member_id.toLowerCase().includes(needle) ||
-          (t.participant_worker_id ?? '').toLowerCase().includes(needle) ||
-          (t.token_hint ?? '').toLowerCase().includes(needle) ||
-          (t.label ?? '').toLowerCase().includes(needle) ||
-          (t.roles ?? []).some((r) => r.toLowerCase().includes(needle))
-        )
-      }),
-    [tokens, activeOnly, needle],
+  const { members: filteredMembers, pages, total, current } = useMemo(
+    () => githubPage(github, query, remote ? github.page : memberPage),
+    [github, query, memberPage, remote],
   )
 
-  const ghMembers = github?.members ?? []
-  const adminCount = useMemo(
-    () =>
-      github?.admin_count ??
-      ghMembers.filter((m) => parseRoles(m.roles).includes('admin')).length,
-    [github, ghMembers],
-  )
-  const filteredMembers = useMemo(
-    () =>
-      ghMembers.filter(
-        (m) =>
-          !needle ||
-          m.member_id.toLowerCase().includes(needle) ||
-          ('@' + m.login.toLowerCase()).includes(needle) ||
-          ('#' + m.github_id).includes(needle),
-      ),
-    [ghMembers, needle],
-  )
+  function goPage(next: number) {
+    if (remote) void loadGithub(query.trim(), next)
+    else setMemberPage(next)
+  }
 
   const pageSize = 25
   const totalPages = Math.max(1, Math.ceil(filteredTokens.length / pageSize))
   const curPage = Math.min(page, totalPages)
   const tokenSlice = filteredTokens.slice((curPage - 1) * pageSize, curPage * pageSize)
 
-  async function toggleTrust(tok: TokenRow) {
-    if (!tok.token_id || !writable || busyKey) return
-    const nextTrusted = !tok.roles.includes('trusted_verifier')
-    setBusyKey(tok.token_id)
-    setErr('')
-    setOk('')
-    try {
-      await api(`ops/tokens/${encodeURIComponent(tok.token_id)}/trust`, { trusted: nextTrusted }, session.csrf)
-      setOk(`已${nextTrusted ? '授予' : '取消'} ${tok.member_id} 的可信算力权限`)
-      await loadAll()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusyKey('')
-    }
-  }
-
-  async function revokeToken(tok: TokenRow) {
-    if (!tok.token_id || !writable || busyKey) return
-    if (!window.confirm(`确认永久撤销 ${tok.member_id} 的令牌（${tok.token_hint || tok.token_id}）？撤销后不可恢复。`)) {
-      return
-    }
-    setBusyKey(tok.token_id)
-    setErr('')
-    setOk('')
-    try {
-      await api(`ops/tokens/${encodeURIComponent(tok.token_id)}/revoke`, {}, session.csrf)
-      setOk(`已撤销 ${tok.member_id} 的令牌`)
-      await loadAll()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusyKey('')
-    }
+  function changeToken(tok: TokenRow, revoke = false) {
+    if (!tok.token_id || !activeDynamic(tok) || tab !== 'tokens') return
+    const roles = tokenRoles(tok)
+    if (!revoke && !hasVerifierRole(roles)) return
+    const trusted = !roles.includes('trusted_verifier')
+    const action = revoke ? 'token.revoke' : trusted ? 'token.trust' : 'token.untrust'
+    if (!writable(action)) return
+    const title = revoke ? '永久撤销令牌' : trusted ? '授予可信权限' : '取消可信权限'
+    const tokenPath = `ops/tokens/${encodeURIComponent(tok.token_id)}`
+    const valid = (row?: TokenRow) => row?.token_id === tok.token_id && row?.member_id === tok.member_id &&
+      (revoke ? row.active === false && !!row.revoked_at : activeDynamic(row) && tokenRoles(row).includes('trusted_verifier') === trusted)
+    change.review({
+      action, title,
+      target: `${tok.member_id} · ${tok.token_hint || '未提供掩码'}${tok.label ? ' · ' + tok.label : ''}`,
+      preview: <p>{revoke ? '活跃 → 永久撤销。使用此令牌的脚本与验证节点将失去访问权限。如果这是最后一枚活跃 Prover 令牌，尚未进入核验的相关租约可能释放。'
+        : trusted ? '未授信 → 可信。该验证节点可获得正式验证资格，实际接单状态请在验证池核对。'
+          : '可信 → 未授信。该令牌将失去可信验证资格，请核对正式验证容量。'}</p>,
+      before: async () => {
+        const fresh = (await loadTokens())?.tokens.find(t => t.token_id === tok.token_id)
+        if (!fresh || fresh.member_id !== tok.member_id || fresh.token_hint !== tok.token_hint || fresh.label !== tok.label || !activeDynamic(fresh) ||
+          !sameRoles(roles, tokenRoles(fresh))) return '令牌已变化或不可用，请重新核对。'
+      },
+      send: () => api<TokenRow>(tokenPath + (revoke ? '/revoke' : '/trust'), revoke ? {} : { trusted }, session.csrf),
+      read: loadTokens,
+      receipt: row => valid(row) ? '已收到令牌状态回执' : undefined,
+      matches: (_, res) => valid(res.tokens.find(t => t.token_id === tok.token_id)),
+    })
   }
 
   function openRoleModal(m: GithubMember) {
-    const roles = parseRoles(m.roles)
+    if (!writable('github.roles') || tab !== 'github') return
     setEditing(m)
-    setPrimaryRole(roles.find((r) => PRIMARY_ROLES.includes(r)) ?? '')
-    setVerifierRole(roles.find((r) => VERIFIER_ROLES.includes(r)) ?? '')
-  }
-
-  async function saveRoles(e: FormEvent) {
-    e.preventDefault()
-    if (!editing || !writable || busyKey) return
-    const orig = parseRoles(editing.roles)
-    const next = [primaryRole, verifierRole].filter(Boolean)
-    if (!next.length) {
-      setErr('请至少保留一项角色；如需停用请点「停用成员」')
-      return
-    }
-    if (orig.includes('admin') && !next.includes('admin') && adminCount <= 1) {
-      setErr('这是最后一位管理员，禁止移除其 admin 角色')
-      return
-    }
-    setBusyKey(`gh:${editing.github_id}`)
-    setErr('')
-    setOk('')
-    try {
-      await api(
-        'ops/github/roles',
-        { github_id: editing.github_id, roles: next, expected_roles: orig },
-        session.csrf,
-      )
-      setOk(`已更新 ${editing.member_id} (@${editing.login}) 的角色为 ${next.join('、')}`)
-      setEditing(null)
-      await loadAll()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusyKey('')
-    }
-  }
-
-  async function removeMember(m: GithubMember) {
-    if (!writable || busyKey) return
+    if (draftTarget.current === m.github_id) return
+    draftTarget.current = undefined
     const roles = parseRoles(m.roles)
-    if (roles.includes('admin') && adminCount <= 1) {
-      setErr('这是最后一位管理员，禁止停用')
-      return
-    }
-    if (
-      !window.confirm(
-        `确认停用 @${m.login}（${m.member_id}）？将立即注销其会话、永久撤销所有令牌并释放其租约！`,
-      )
-    ) {
-      return
-    }
-    setBusyKey(`rm:${m.github_id}`)
-    setErr('')
-    setOk('')
-    try {
-      await api('ops/github/remove', { github_id: m.github_id, expected_roles: roles }, session.csrf)
-      setOk(`已停用成员 @${m.login} (${m.member_id})`)
-      await loadAll()
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setErr(errorMessage(e))
-    } finally {
-      setBusyKey('')
-    }
+    setPrimaryRole(roles.find(r => PRIMARY_ROLES.includes(r)) ?? '')
+    setVerifierRole(roles.find(r => VERIFIER_ROLES.includes(r)) ?? '')
+  }
+
+  function changeMember(m: GithubMember, next: string[] | null) {
+    const action = next ? 'github.roles' : 'github.remove'
+    if (!writable(action) || tab !== 'github' || !github || (next && !next.length)) return
+    const old = parseRoles(m.roles)
+    if (sameRoles(old, next ?? [])) return
+    const removesAdmin = old.includes('admin') && !next?.includes('admin')
+    if (removesAdmin && (adminCount ?? 0) <= 1) return
+    const label = (roles: string[]) => roles.join('、') || '已停用'
+    const title = !next ? '停用成员' : old.length ? '调整角色' : '恢复角色'
+    const read = () => loadGithub(github.query, remote ? github.page : 1)
+    const find = (rows: GithubMember[]) => rows.find(row => row.github_id === m.github_id)
+    if (next) draftTarget.current = m.github_id
+    setEditing(null)
+    change.review({
+      action,
+      title, target: `@${m.login} · ${m.member_id} · #${m.github_id}`,
+      preview: <>
+        <strong>{label(old)} → {label(next ?? [])}</strong>
+        <p>{next ? '角色变更可能使现有代理会话失效、释放租约并撤销不再获授权的令牌。恢复角色不会恢复已撤销的令牌。'
+          : '将注销该成员的会话、撤销动态令牌并释放租约。已撤销的令牌不能恢复。'}</p>
+      </>,
+      before: async () => {
+        const fresh = await read()
+        const row = fresh && find(fresh.members)
+        if (!row || row.member_id !== m.member_id || row.login !== m.login || !sameRoles(parseRoles(row.roles), old)) {
+          return '成员或角色已变化，重新打开角色编辑可核对拟变更。'
+        }
+        if (removesAdmin && (adminCountOf(fresh ?? null) ?? 0) <= 1) return '无法确认另有管理员，禁止移除最后一位管理员。'
+      },
+      send: () => api<{ members: GithubMember[] }>('ops/github/' + (next ? 'roles' : 'remove'),
+        { github_id: m.github_id, expected_roles: old, ...(next && { roles: next }) }, session.csrf),
+      read,
+      receipt: res => {
+        if (!Array.isArray(res.members)) return
+        const row = find(res.members)
+        // Host returns the first 1000 bindings, including for off-page writes.
+        if (row ? !readRoles(row.roles) || row.member_id !== m.member_id ||
+            !sameRoles(parseRoles(row.roles), next ?? []) : res.members.length < 1000) return
+        return 'Host 返回成员列表，目标为' + label(next ?? [])
+      },
+      matches: (_, res) => {
+        const row = find(res.members)
+        return !!row && row.member_id === m.member_id && sameRoles(parseRoles(row.roles), next ?? [])
+      },
+      done: () => { draftTarget.current = undefined },
+    })
   }
 
   return (
     <div className="stack">
       <section className="panel">
         <div className="panel-head">
-          <div className="wb-tabs" role="tablist">
-            <button type="button" role="tab" aria-selected={tab === 'tokens'} onClick={() => setTab('tokens')}>
+          <div className="wb-tabs" role="group" aria-label="成员管理视图">
+            <button type="button" aria-pressed={tab === 'tokens'} disabled={change.busy} onClick={() => selectTab('tokens')}>
               <KeyRound size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />
-              成员令牌 ({tokens.filter((t) => t.active).length} 活跃 / {tokens.length})
+              成员令牌 {tab === 'tokens' && tokenDetail.data && `(${tokens.filter(t => t.active).length} 活跃 / ${tokens.length})`}
             </button>
-            <button type="button" role="tab" aria-selected={tab === 'github'} onClick={() => setTab('github')}>
+            <button type="button" aria-pressed={tab === 'github'} disabled={change.busy} onClick={() => selectTab('github')}>
               <Users size={14} style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />
-              GitHub 团队 ({ghMembers.length})
+              GitHub 团队
             </button>
           </div>
-          <button type="button" className="btn sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw size={14} className={loading ? 'rotate' : ''} /> 刷新
+          <button type="button" className="btn sm" onClick={refresh} disabled={detail.loading || change.busy}>
+            <RefreshCw size={14} className={detail.loading ? 'rotate' : ''} /> 刷新
           </button>
         </div>
 
-        {err && <div className="wb-sub-banner" role="alert" style={{ marginBottom: 12 }}>{err}</div>}
-        {ok && <div className="wb-sub-banner ok" role="status" style={{ marginBottom: 12 }}>{ok}</div>}
-
-        <div className="wb-toolbar">
-          <label className="search">
-            <Search size={16} />
-            <input
-              type="search"
-              placeholder={tab === 'tokens' ? '按成员 ID / 令牌提示 / 角色搜索' : '按成员 ID / @login / #github_id 搜索'}
-              value={search}
-              onChange={(e) => {
-                setSearch(e.target.value)
-                setPage(1)
-              }}
-            />
-          </label>
-          {tab === 'tokens' && (
-            <label className="wb-check">
-              <input
-                type="checkbox"
-                checked={activeOnly}
-                onChange={(e) => {
-                  setActiveOnly(e.target.checked)
-                  setPage(1)
-                }}
-              />
-              仅显示活跃令牌
-            </label>
-          )}
-        </div>
+        <DetailStatus source={tab === 'tokens' ? '令牌列表' : remote ? 'GitHub 服务端查询' : 'GitHub 概览缓存'}
+          detail={detail} session={session} action={tab === 'tokens' ? 'token.trust' : 'github.roles'} />
+        <details className="wb-guide" key={tab}>
+          <summary>{tab === 'tokens' ? '授信和撤销会影响什么？' : '角色变更和停用会影响什么？'}</summary>
+          <p>{tab === 'tokens'
+            ? '授信影响正式验证资格，实际接单还取决于验证池状态。撤销会永久中断该令牌的访问，撤销最后一枚可解题令牌还可能释放尚未进入核验的租约。授信、取消可信和撤销需分别授权。'
+            : '角色降级或停用可能注销会话、撤销动态令牌并释放租约。恢复角色不会恢复已撤销的令牌。调整角色与停用需分别授权，管理员总数未知时无法确认是否为最后一位。'}</p>
+        </details>
+        {change.feedback}
 
         {tab === 'tokens' ? (
+          <div className="wb-toolbar">
+            <label className="search">
+              <Search size={16} />
+              <input type="search" aria-label="本地筛选令牌，按成员、令牌提示或角色查找"
+                placeholder="本地筛选成员 / 令牌提示 / 角色" value={search}
+                onChange={e => { setSearch(e.target.value); setPage(1) }} />
+            </label>
+            <label className="wb-check">
+              <input type="checkbox" checked={activeOnly} onChange={e => { setActiveOnly(e.target.checked); setPage(1) }} />
+              仅显示活跃令牌
+            </label>
+            {tokenDetail.data && <span className="subtle" role="status">匹配 {filteredTokens.length} 条 · 静态令牌仅供查看</span>}
+          </div>
+        ) : (
+          <>
+            <form className="wb-toolbar" role="search" aria-label="GitHub 团队"
+              onSubmit={e => {
+                e.preventDefault()
+                if (remote && !team.loading && !change.busy) void loadGithub()
+              }}>
+              <label className="search">
+                <Search size={16} />
+                <input type="search" aria-label="查找 GitHub 成员，按成员 ID、登录名或 GitHub 编号查找"
+                  placeholder="成员 ID / @login / #github_id" value={query} maxLength={128}
+                  disabled={change.busy || (!github && team.loading)}
+                  onChange={e => { setQuery(e.target.value); setMemberPage(1) }} />
+              </label>
+              {remote && (
+                <button type="submit" className="btn sm" disabled={team.loading || change.busy}>服务端搜索</button>
+              )}
+              {query && <button type="button" className="btn sm" disabled={team.loading || change.busy}
+                onClick={() => { setQuery(''); setMemberPage(1); if (remote) void loadGithub('') }}>清空</button>}
+              {github && <span className="subtle" role="status">
+                {remote ? pendingSearch ? '关键词已改，请搜索后查看结果' : '服务端搜索' :
+                  github.remote_search !== false ? '未返回成员数据，无法确认是否接入' :
+                    github.members.length >= 1000 ? '仅筛选概览前 1000 人，可能还有其他成员' : '本地筛选已加载成员'}
+                {!pendingSearch && github.remote_search != null && ` · 匹配 ${total} 人`}
+                {adminCount != null && ` · 全队管理员 ${adminCount} 人`}
+              </span>}
+            </form>
+          </>
+        )}
+
+        {!detail.data ? (
+          detail.loading && <div className="empty" role="status">正在读取…</div>
+        ) : tab === 'tokens' ? (
           tokenSlice.length ? (
             <>
               <div className="table-scroll">
-                <table className="data-table">
+                <table className="data-table" aria-label="成员令牌">
                   <thead>
                     <tr>
                       <th>成员 / 令牌</th>
@@ -1274,9 +1375,9 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                   <tbody>
                     {tokenSlice.map((t, i) => {
                       const isStatic = t.token_id === null || t.source === 'static'
-                      const roles = t.roles?.length ? t.roles : t.role ? [t.role] : []
+                      const roles = tokenRoles(t)
                       const isTrusted = roles.includes('trusted_verifier')
-                      const busy = t.token_id !== null && busyKey === t.token_id
+                      const disabled = !activeDynamic(t)
                       return (
                         <tr key={t.token_id ?? `static-${t.member_id}-${i}`}>
                           <td>
@@ -1298,7 +1399,9 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                           </td>
                           <td>
                             <div className="wb-tags">
-                              <span className={`tag ${t.active ? 'ok' : 'bad'}`}>{t.active ? '活跃' : '已撤销'}</span>
+                              <span className={`tag ${t.active && !t.revoked_at ? 'ok' : ''}`}>
+                                {t.revoked_at ? '已撤销' : t.active === true ? '活跃' : t.active === false ? '未激活或已过期' : '未知'}
+                              </span>
                               {isStatic && <span className="tag">静态</span>}
                             </div>
                           </td>
@@ -1312,8 +1415,8 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                                 <button
                                   type="button"
                                   className="btn sm"
-                                  disabled={isStatic || !t.active || !writable || busy}
-                                  onClick={() => void toggleTrust(t)}
+                                  disabled={disabled || !writable(isTrusted ? 'token.untrust' : 'token.trust')}
+                                  onClick={() => changeToken(t)}
                                 >
                                   {isTrusted ? '取消可信' : '设为可信'}
                                 </button>
@@ -1321,8 +1424,8 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                               <button
                                 type="button"
                                 className="btn sm danger"
-                                disabled={isStatic || !t.active || !writable || busy}
-                                onClick={() => void revokeToken(t)}
+                                disabled={disabled || !writable('token.revoke')}
+                                onClick={() => changeToken(t, true)}
                               >
                                 撤销
                               </button>
@@ -1354,11 +1457,11 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               )}
             </>
           ) : (
-            <div className="empty">没有匹配的成员令牌</div>
+            <div className="empty">{tokens.length ? '已加载令牌中没有匹配项' : '本次读取未返回成员令牌'}</div>
           )
-        ) : filteredMembers.length ? (
+        ) : pendingSearch ? null : filteredMembers.length ? (
           <div className="table-scroll">
-            <table className="data-table">
+            <table className="data-table" aria-label="GitHub 团队成员">
               <thead>
                 <tr>
                   <th>成员 ID</th>
@@ -1370,6 +1473,7 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               <tbody>
                 {filteredMembers.map((m) => {
                   const roles = parseRoles(m.roles)
+                  const blocked = roles.includes('admin') && (adminCount ?? 0) <= 1
                   return (
                     <tr key={m.github_id}>
                       <td><strong>{m.member_id}</strong></td>
@@ -1394,7 +1498,7 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                           <button
                             type="button"
                             className="btn sm"
-                            disabled={!writable || !!busyKey}
+                            disabled={!writable('github.roles')}
                             onClick={() => openRoleModal(m)}
                           >
                             {roles.length ? '调整角色' : '恢复角色'}
@@ -1403,12 +1507,13 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
                             <button
                               type="button"
                               className="btn sm danger"
-                              disabled={!writable || !!busyKey}
-                              onClick={() => void removeMember(m)}
+                              disabled={!writable('github.remove') || blocked}
+                              onClick={() => changeMember(m, null)}
                             >
                               停用成员
                             </button>
                           )}
+                          {blocked && <span className="subtle">{adminCount == null ? '管理员总数未知' : '最后一位管理员'}</span>}
                         </div>
                       </td>
                     </tr>
@@ -1418,13 +1523,25 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
             </table>
           </div>
         ) : (
-          <div className="empty">暂无匹配的 GitHub 团队成员</div>
+          <div className="empty">{github?.remote_search == null ? '当前概览未提供 GitHub 团队信息' :
+            total > 0 ? '本页已无成员，请返回上一页' : query.trim() ? '当前查询未命中成员' : '本次读取没有返回团队成员'}</div>
+        )}
+        {tab === 'github' && !pendingSearch && (pages > 1 || current > 1) && (
+          <div className="row wb-pager" role="group" aria-label="GitHub 成员分页">
+            <span className="subtle" role="status">第 {current} / {pages} 页</span>
+            <button type="button" className="btn sm" disabled={team.loading || change.busy || current <= 1} onClick={() => goPage(1)}>首页</button>
+            <button type="button" className="btn sm" disabled={team.loading || change.busy || current <= 1} onClick={() => goPage(current - 1)}>上一页</button>
+            <button type="button" className="btn sm" disabled={team.loading || change.busy || current >= pages} onClick={() => goPage(current + 1)}>下一页</button>
+          </div>
         )}
       </section>
 
       {editing && (
         <ModalDialog title={`调整角色 · ${editing.member_id} (@${editing.login})`} onClose={() => setEditing(null)}>
-          <form className="stack" onSubmit={(e) => void saveRoles(e)}>
+          <form className="stack" onSubmit={e => { e.preventDefault(); changeMember(editing, nextRoles) }}>
+            <div className="subtle">当前角色 {currentRoles.join('、') || '已停用'}
+              {draftTarget.current === editing.github_id && ' · 已保留上次拟变更，请重新核对'}
+            </div>
             <label className="wb-field">
               <span>主角色</span>
               <select value={primaryRole} onChange={(e) => setPrimaryRole(e.target.value)}>
@@ -1451,10 +1568,12 @@ export function AccessPage({ session, onAuthLost, onRefreshAll }: PageProps) {
               <button type="button" className="btn" onClick={() => setEditing(null)}>
                 取消
               </button>
-              <button type="submit" className="btn primary" disabled={!!busyKey}>
-                保存角色
+              <button type="submit" className="btn primary" disabled={!writable('github.roles') || !nextRoles.length || demotionBlocked || sameRoles(currentRoles, nextRoles)}>
+                预览角色变更
               </button>
             </div>
+            {!nextRoles.length && <span className="subtle">至少保留一项角色。停用成员请使用列表中的停用操作。</span>}
+            {demotionBlocked && <div role="alert" className="wb-sub-banner">{adminCount == null ? '管理员总数未知，无法移除管理员角色。' : '禁止移除最后一位管理员。'}</div>}
           </form>
         </ModalDialog>
       )}
@@ -1474,78 +1593,70 @@ function previewMember(value: string): string | null {
   return parts[0]
 }
 
-export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps) {
+export function AttributionPage(props: PageProps) {
+  const { session, onAuthLost } = props
   const [nodeId, setNodeId] = useState('')
-  const [node, setNode] = useState<AdminNodeDetail | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [err, setErr] = useState('')
-  const [ok, setOk] = useState('')
-
+  const detail = useDetail<AdminNodeDetail>(onAuthLost)
+  const change = useChange(props)
+  const target = nodeId.trim()
+  const node = detail.data?.node_id === target ? detail.data : null
+  const canRead = session.mode === 'live' && validSegment(target) && !change.busy && !detail.loading
   const [contributor, setContributor] = useState('')
   const [reason, setReason] = useState('')
-  const [confirmOpen, setConfirmOpen] = useState(false)
-  const [saving, setSaving] = useState(false)
-
-  const writable = session.writable && !!session.csrf
+  const localPreview = !!businessRestriction(session, 'node.contributor')
   const editable = node?.status === 'VERIFIED' || node?.status === 'DECOMPOSED'
+  const canEdit = editable && detail.ready && !change.busy
   const cleanName = contributor.trim()
   const member = previewMember(cleanName)
   const cleanReason = reason.trim()
-  const canSubmit = Boolean(
-    writable && node && editable && member && cleanReason && cleanName !== node.contributor && !saving,
-  )
+  const canPreview = canEdit && !!member && !!cleanReason && cleanName !== node?.contributor
 
-  async function lookup(idToFetch?: string) {
-    const target = (idToFetch ?? nodeId).trim()
-    if (!target) return
-    setLoading(true)
-    setErr('')
-    setOk('')
-    try {
-      const res = await api<AdminNodeDetail>(`ops/nodes/${encodeURIComponent(target)}`)
-      setNode(res)
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setNode(null)
-      setErr(errorMessage(e))
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  async function commitCorrection() {
-    if (!node || !canSubmit) return
-    setSaving(true)
-    setErr('')
-    setOk('')
-    try {
-      const res = await api<{ changed: boolean; new_contributor: string; audit_id: number | null }>(
-        `ops/nodes/${encodeURIComponent(node.node_id)}/contributor`,
-        {
-          contributor: cleanName,
-          reason: cleanReason,
-          expected_contributor: node.contributor,
-        },
-        session.csrf,
-      )
-      setOk(
-        res.changed
-          ? `归属已更正为 ${res.new_contributor}（Host 审计 ID: ${res.audit_id ?? '—'}）`
-          : '归属未变化，未新增审计记录',
-      )
+  function editTarget(value: string) {
+    if (value.trim() !== target) {
+      detail.clear()
+      change.clear()
       setContributor('')
       setReason('')
-      setConfirmOpen(false)
-      await lookup(node.node_id)
-      onRefreshAll()
-    } catch (e: unknown) {
-      if ((e as { status?: number })?.status === 401) return onAuthLost()
-      setConfirmOpen(false)
-      setErr(errorMessage(e))
-      await lookup(node.node_id)
-    } finally {
-      setSaving(false)
     }
+    setNodeId(value)
+  }
+
+  function lookup() {
+    return detail.read(() => api<AdminNodeDetail>(`ops/nodes/${encodeURIComponent(target)}`),
+      row => validNode(row, target))
+  }
+
+  function reviewCorrection() {
+    if (!node || !canPreview) return
+    change.review({
+      action: 'node.contributor',
+      title: '更正节点归属',
+      target: `${node.task_id} · ${node.node_id} · ${node.status}`,
+      preview: <>
+        <dl className="wb-kv">
+          <dt>贡献者</dt><dd>{node.contributor ?? '未归属'} → <strong>{cleanName}</strong></dd>
+          <dt>排行榜成员</dt><dd>{node.canonical_member ?? '未归属'} → <strong>{member}</strong></dd>
+          <dt>更正原因</dt><dd className="wb-preview">{cleanReason}</dd>
+        </dl>
+        <p>更正会影响排行榜贡献与结算权重。请核实原作者和代交依据，当前归属记录无法证明原作者身份。</p>
+      </>,
+      before: async () => {
+        const latest = await lookup()
+        if (!latest || !sameAttribution(node, latest)) return '节点状态、归属或审计记录已变化，或无法读取。请重新核对。'
+      },
+      send: () => api<CorrectionResult>(
+        `ops/nodes/${encodeURIComponent(target)}/contributor`,
+        { contributor: cleanName, reason: cleanReason, expected_contributor: node.contributor },
+        session.csrf,
+      ),
+      read: lookup,
+      receipt: result => correctionReceipt(result, node, cleanName),
+      matches: (result, current) => matchesCorrection(result, current, cleanReason),
+      done: () => {
+        setContributor('')
+        setReason('')
+      },
+    })
   }
 
   return (
@@ -1557,14 +1668,16 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
             查询与更正节点贡献归属
           </h2>
         </div>
-        <p className="subtle" style={{ marginBottom: 14 }}>
-          原样代交后，可将排行榜贡献与结算权重归还原作者。仅 <code>VERIFIED</code> 和 <code>DECOMPOSED</code> 状态节点允许修改，修改自带 CAS 冲突校验与 Host 审计编号。
+        <p className="wb-guide">
+          查询当前贡献者和最近 10 条归属变更。仅 <code>VERIFIED</code> 和 <code>DECOMPOSED</code> 状态允许更正。更正前需核实原作者和代交依据。
         </p>
+        <DetailStatus source="节点归属与审计" detail={detail} session={session} action="node.contributor" />
+        {session.mode === 'demo' && <p className="wb-guide">演示环境未连接 Host，无法查询真实节点。</p>}
         <form
           className="wb-toolbar"
           onSubmit={(e) => {
             e.preventDefault()
-            void lookup()
+            if (canRead) void lookup()
           }}
         >
           <label className="search" style={{ flex: '1 1 320px' }}>
@@ -1572,17 +1685,20 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
             <input
               type="text"
               required
+              aria-label="完整节点 ID"
+              maxLength={128}
+              disabled={change.busy}
               placeholder="输入完整 node_id"
               value={nodeId}
-              onChange={(e) => setNodeId(e.target.value)}
+              onChange={(e) => editTarget(e.target.value)}
             />
           </label>
-          <button type="submit" className="btn primary" disabled={loading || !nodeId.trim()}>
-            {loading ? '查询中…' : '查询节点'}
+          <button type="submit" className="btn primary" disabled={!canRead}>
+            {detail.loading ? '查询中…' : '查询节点'}
           </button>
         </form>
-        {err && <div className="wb-sub-banner" role="alert">{err}</div>}
-        {ok && <div className="wb-sub-banner ok" role="status">{ok}</div>}
+        {target && !validSegment(target) && <div role="alert" className="wb-sub-banner">请核对完整节点 ID，不能包含空格、斜杠或连续两个点。</div>}
+        {change.feedback}
       </section>
 
       {node && (
@@ -1609,8 +1725,9 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
 
             <section className="panel">
               <div className="panel-head">
-                <h2>更正归属</h2>
+                <h2>{localPreview ? '预览归属变化' : '更正归属'}</h2>
               </div>
+              {localPreview && <p className="wb-guide">仅在本页预览，不会提交。切换节点或离开页面会清空填写内容。</p>}
               {!editable && (
                 <div className="wb-sub-banner" style={{ marginBottom: 12 }}>
                   当前状态为 {node.status}，仅 VERIFIED / DECOMPOSED 允许更正归属。
@@ -1620,7 +1737,7 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
                 className="stack"
                 onSubmit={(e) => {
                   e.preventDefault()
-                  if (canSubmit) setConfirmOpen(true)
+                  reviewCorrection()
                 }}
               >
                 <label className="wb-field">
@@ -1628,7 +1745,8 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
                   <input
                     type="text"
                     required
-                    disabled={!editable || !writable}
+                    disabled={!canEdit}
+                    maxLength={100}
                     value={contributor}
                     onChange={(e) => setContributor(e.target.value)}
                   />
@@ -1645,15 +1763,15 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
                   <textarea
                     required
                     maxLength={1000}
-                    disabled={!editable || !writable}
+                    disabled={!canEdit}
                     placeholder="说明代交情况和核实依据"
                     value={reason}
                     onChange={(e) => setReason(e.target.value)}
                   />
                 </label>
                 <div className="row">
-                  <button type="submit" className="btn primary" disabled={!canSubmit}>
-                    提交更正
+                  <button type="submit" className="btn primary" disabled={!canPreview}>
+                    预览更正
                   </button>
                 </div>
               </form>
@@ -1664,7 +1782,7 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
             <div className="panel-head">
               <h2>
                 <ShieldAlert size={18} />
-                历史变更审计
+                归属变更审计（最近 10 条）
               </h2>
             </div>
             {node.history?.length ? (
@@ -1701,32 +1819,6 @@ export function AttributionPage({ session, onAuthLost, onRefreshAll }: PageProps
         </>
       )}
 
-      {confirmOpen && node && (
-        <ModalDialog title="确认更正节点归属" onClose={() => !saving && setConfirmOpen(false)}>
-          <dl className="wb-kv">
-            <dt>节点 ID</dt>
-            <dd><code>{node.node_id}</code></dd>
-            <dt>贡献者</dt>
-            <dd>
-              {node.contributor ?? '未归属'} → <strong>{cleanName}</strong>
-            </dd>
-            <dt>排行榜成员</dt>
-            <dd>
-              {node.canonical_member ?? '未归属'} → <strong>{member}</strong>
-            </dd>
-            <dt>原因</dt>
-            <dd>{cleanReason}</dd>
-          </dl>
-          <div className="row">
-            <button type="button" className="btn" disabled={saving} onClick={() => setConfirmOpen(false)}>
-              取消
-            </button>
-            <button type="button" className="btn primary" disabled={saving} onClick={() => void commitCorrection()}>
-              {saving ? '提交中…' : '确认更正'}
-            </button>
-          </div>
-        </ModalDialog>
-      )}
     </div>
   )
 }

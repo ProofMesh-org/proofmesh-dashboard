@@ -216,6 +216,20 @@
 }
 
 /* Host CPU/Memory/Disk Probes & Traffic/Bandwidth Billing (#fleet) */
+.hp-panel .panel-head > h2,
+.hp-panel .panel-head .tag,
+.hp-panel .hp-spark-head,
+.hp-panel .hp-legend {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.hp-panel .hp-controls {
+  min-width: 0;
+  max-width: 100%;
+}
 .hp-controls {
   display: flex;
   flex-wrap: wrap;
