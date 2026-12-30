@@ -46,14 +46,17 @@ function Plot({ points, metric, hours, end }: PlotProps) {
   const gradient = useId()
   const [cursor, setCursor] = useState<number | null>(null)
   const n = points.length
-  const tick = axisStep(Math.max(...points.flatMap((p) => (p.value == null ? [] : [p.value]))), metric)
+  const tick = useMemo(
+    () => axisStep(points.reduce((peak, p) => Math.max(peak, p.value ?? 0), 0), metric),
+    [points, metric],
+  )
   const y = (value: number) => 100 - (value / (4 * tick)) * 100
   const lines = useMemo(
     () => curves(points.map((p) => (p.value == null ? null : y(p.value)))),
     [points, tick],
   )
   const x = (i: number) => `${(i / n) * 100}%`
-  const selected = cursor ?? n - 1
+  const selected = Math.min(cursor ?? n - 1, n - 1)
   const active = points[selected]
   const left = x(selected + 1)
   const top = active.value == null ? null : y(active.value)
@@ -63,6 +66,7 @@ function Plot({ points, metric, hours, end }: PlotProps) {
 
   function track(event: PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect()
+    if (rect.width <= 0) return
     const index = Math.round((n * (event.clientX - rect.left)) / rect.width) - 1
     setCursor(Math.max(0, Math.min(n - 1, index)))
   }
@@ -97,7 +101,7 @@ function Plot({ points, metric, hours, end }: PlotProps) {
       className="trend-plot numeric"
       role="slider"
       tabIndex={0}
-      aria-label={`${metrics[metric].label}增量，方向键查看各时段`}
+      aria-label={`${metrics[metric].label}增量，方向键查看各时段，Home 和 End 跳至首末时段`}
       aria-valuemin={1}
       aria-valuemax={n}
       aria-valuenow={selected + 1}
@@ -174,18 +178,23 @@ function Plot({ points, metric, hours, end }: PlotProps) {
 export function Trend({ data, hours }: { data: Overview; hours: number }) {
   const [metric, setMetric] = useState<Counter>('tokens')
   const { history, interval, snapshot } = data
-  const points = increments(history, metric, snapshot.at, hours, interval)
+  const points = useMemo(() => increments(history, metric, snapshot.at, hours, interval), [
+    history, metric, snapshot.at, hours, interval,
+  ])
   const valid = points.filter((point) => point.value != null).length
-  const issue = points.find((p) => p.issue && p.issue !== 'gap')?.issue
+  const missing = (Object.keys(issues) as (keyof typeof issues)[]).flatMap((issue) => {
+    const count = points.filter((point) => point.issue === issue).length
+    return count ? [issues[issue] + ' ' + count + ' 段'] : []
+  })
   const duration = interval < 3600 ? `${interval / 60} 分钟` : `${interval / 3600} 小时`
   return (
     <section className="panel trend">
       <div className="panel-head">
         <h2>
           <ChartSpline size={17} />
-          消费趋势
+          用量趋势
         </h2>
-        <div className="trend-switch" role="group" aria-label="消费指标">
+        <div className="trend-switch" role="group" aria-label="用量指标">
           {(Object.keys(metrics) as Counter[]).map((key) => (
             <button type="button" key={key} aria-pressed={metric === key} onClick={() => setMetric(key)}>
               {metrics[key].label}
@@ -194,9 +203,11 @@ export function Trend({ data, hours }: { data: Overview; hours: number }) {
         </div>
       </div>
       <div className="trend-caption subtle">
-        <span>单位 {metrics[metric].unit}</span>每 {duration} 分桶，取相邻桶末值之差
-        {valid > 0 && valid < points.length && <span>缺 {points.length - valid} 段</span>}
+        <span>单位 {metrics[metric].unit}</span>
+        {points.length > 0 && <>每 {duration} 分桶，取相邻桶末值之差</>}
+        {points.length > 0 && <span>有效 {valid} / {points.length} 段</span>}
       </div>
+      {missing.length > 0 && <p className="trend-gaps">{missing.join(' · ')}。缺测不计入增量。</p>}
       {valid > 0 ? (
         <Plot
           key={`${hours}-${metric}-${interval}`}
@@ -206,7 +217,15 @@ export function Trend({ data, hours }: { data: Overview; hours: number }) {
           end={snapshot.at}
         />
       ) : (
-        <div className="empty">{issue ? issues[issue] : '等待两个相邻时段的采样'}，暂无可用增量</div>
+        <div className="empty">
+          {points.length ? '暂无可用增量，请等待两个相邻时段的有效采样' : '采样间隔无效，请刷新后重试'}
+        </div>
+      )}
+      {valid > 0 && (
+        <div className="trend-latest">
+          <span>末段增量 <strong>{amount(points[points.length - 1], metric)}</strong></span>
+          <span>轻触、悬停或用方向键逐段查看</span>
+        </div>
       )}
     </section>
   )

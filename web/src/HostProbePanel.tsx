@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDownUp,
   Cpu,
@@ -8,7 +8,7 @@ import {
   RefreshCw,
   Server,
 } from 'lucide-react'
-import { api, errorMessage, fmtDuration } from './api'
+import { api, errorMessage, fmtDuration, fmtTime } from './api'
 import type { HostProbeData, HostProbeWindow } from './types'
 
 const WINDOWS: readonly [HostProbeWindow, string][] = [
@@ -54,6 +54,10 @@ function pctTone(pct: number | null | undefined): '' | 'warn' | 'bad' {
   return ''
 }
 
+function usablePercentage(value: number | null | undefined) {
+  return value != null && Number.isFinite(value) && value >= 0 && value <= 100
+}
+
 function Sparkline({
   title,
   unit,
@@ -89,12 +93,12 @@ function Sparkline({
   const rawMax = fixedMax ?? Math.max(0.1, ...allVals) * 1.15
   const yMax = rawMax > 0 ? rawMax : 1
 
-  const xOf = (i: number) =>
-    series.length <= 1 ? padL + plotW / 2 : padL + (i / (series.length - 1)) * plotW
-  const yOf = (v: number) => padT + plotH - Math.min(1, Math.max(0, v / yMax)) * plotH
-
   const firstTs = series[0]?.at
   const lastTs = series[series.length - 1]?.at
+  const xOf = (ts: number) =>
+    lastTs <= firstTs ? padL + plotW / 2 : padL + ((ts - firstTs) / (lastTs - firstTs)) * plotW
+  const yOf = (v: number) => padT + plotH - Math.min(1, Math.max(0, v / yMax)) * plotH
+
   const fmtClock = (ts?: number) =>
     ts ? new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }) : ''
 
@@ -149,23 +153,26 @@ function Sparkline({
             </g>
           )}
           {lines.map((l) => {
-            const pts: string[] = []
-            series.forEach((row, idx) => {
+            let start = true
+            const path = series.map((row) => {
               const v = row[l.key]
-              if (typeof v === 'number' && Number.isFinite(v)) {
-                pts.push(`${xOf(idx).toFixed(1)},${yOf(v).toFixed(1)}`)
+              if (typeof v !== 'number' || !Number.isFinite(v)) {
+                start = true
+                return ''
               }
-            })
-            if (pts.length < 2) return null
+              const command = start ? 'M' : 'L'
+              start = false
+              return command + xOf(row.at).toFixed(1) + ',' + yOf(v).toFixed(1)
+            }).join(' ')
             return (
-              <polyline
+              <path
                 key={l.key}
                 fill="none"
                 stroke={l.color}
                 strokeWidth="1.8"
                 strokeLinejoin="round"
                 strokeLinecap="round"
-                points={pts.join(' ')}
+                d={path}
               />
             )
           })}
@@ -177,55 +184,69 @@ function Sparkline({
           </text>
         </svg>
       ) : (
-        <div className="hp-spark-empty">采集点累积中（每 30 秒采样一次，约 1 分钟后绘制走势）</div>
+        <div className="hp-spark-empty">当前窗口的采样点不足，暂时无法绘制趋势</div>
       )}
     </div>
   )
 }
 
-export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
+export function HostProbePanel({ refreshTick, demo }: { refreshTick?: number; demo?: boolean }) {
   const [windowKey, setWindowKey] = useState<HostProbeWindow>('1h')
-  const [data, setData] = useState<HostProbeData | null>(null)
+  const [result, setResult] = useState<HostProbeData | null>(null)
+  const requestId = useRef(0)
+  const data = result?.window === windowKey ? result : null
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [trafficPrice, setTrafficPrice] = useState<string>('')
   const [bwTargetMbps, setBwTargetMbps] = useState<string>('')
 
   async function load(force = false) {
+    const id = ++requestId.current
     setLoading(true)
     try {
       const res = await api<HostProbeData>(
         `ops/host-probe?window=${windowKey}${force ? '&refresh=true' : ''}`,
       )
-      setData(res)
+      if (id !== requestId.current) return
+      if (res.window !== windowKey || !res.host || !res.probes || !Array.isArray(res.series) ||
+          !res.series.every(sample => Number.isFinite(sample?.at)) || !Number.isFinite(res.at) ||
+          !Number.isSafeInteger(res.samples) || res.samples < 0 || !res.traffic_billing || !res.bandwidth_billing) {
+        setErr('返回的时间窗口或探针数据不完整')
+        return
+      }
+      setResult(res)
       setErr('')
     } catch (e) {
-      setErr(errorMessage(e))
+      if (id === requestId.current) setErr(errorMessage(e))
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
   }
 
   useEffect(() => {
     void load()
+    return () => { requestId.current++ }
   }, [windowKey, refreshTick])
 
   const unitPrice = useMemo(() => {
-    const parsed = Number.parseFloat(trafficPrice)
-    if (trafficPrice.trim() && Number.isFinite(parsed) && parsed >= 0) return parsed
-    return data?.traffic_billing.unit_price_cny_per_gib ?? 0.8
+    const parsed = Number(trafficPrice)
+    if (trafficPrice.trim()) return Number.isFinite(parsed) && parsed >= 0 ? parsed : NaN
+    return data?.traffic_billing.unit_price_cny_per_gib ?? NaN
   }, [trafficPrice, data])
 
   const calc = useMemo(() => {
-    if (!data) return null
+    if (!data?.host.interface || !Number.isFinite(data.observed_seconds) || !(data.observed_seconds > 0)) return null
     const tb = data.traffic_billing
     const bb = data.bandwidth_billing
+    if (![tb.window_tx_gib, tb.projected_gib_per_month, tb.projected_gib_per_day, tb.tx_gib_per_hour,
+         tb.unit_price_cny_per_gib, bb.recommended_mbps, bb.p95_recommended_mbps, bb.tier1_cny_per_mbps,
+         bb.tier2_cny_per_mbps].every(n => Number.isFinite(n) && n >= 0)) return null
     const winCost = tb.window_tx_gib * unitPrice
     const monthTrafficCost = tb.projected_gib_per_month * unitPrice
 
-    const customMbps = Number.parseInt(bwTargetMbps, 10)
+    const customMbps = Number(bwTargetMbps)
     const targetMbps =
-      bwTargetMbps.trim() && Number.isFinite(customMbps) && customMbps >= 1
+      bwTargetMbps.trim() && Number.isInteger(customMbps) && customMbps >= 1 && customMbps <= 1000
         ? customMbps
         : bb.recommended_mbps
     const monthBwCost = bwTierCost(targetMbps, bb.tier1_cny_per_mbps, bb.tier2_cny_per_mbps)
@@ -234,8 +255,7 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
       bb.tier1_cny_per_mbps,
       bb.tier2_cny_per_mbps,
     )
-    const cheaper: 'traffic' | 'bandwidth' =
-      monthTrafficCost <= monthBwCost ? 'traffic' : 'bandwidth'
+    const cheaper = monthTrafficCost === monthBwCost ? null : monthTrafficCost < monthBwCost ? 'traffic' : 'bandwidth'
     const savings = Math.abs(monthBwCost - monthTrafficCost)
     return {
       winCost,
@@ -259,11 +279,11 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
   const diskTone = pctTone(disk?.used_pct)
 
   return (
-    <section className="panel hp-panel" aria-label="宿主机探针与网络计费">
+    <section className="panel hp-panel" aria-label="控制台宿主机探针与网络费用估算">
       <div className="panel-head">
         <h2>
           <Server size={17} />
-          宿主机探针 · 流量与带宽计费
+          控制台宿主机探针 · 网络费用估算
           {data?.host.interface && <span className="tag">{data.host.interface}</span>}
           {data?.host.hostname && <span className="tag">{data.host.hostname}</span>}
           {data && data.observed_seconds > 0 && (
@@ -278,7 +298,15 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                 type="button"
                 className="wb-chip"
                 aria-pressed={windowKey === key}
-                onClick={() => setWindowKey(key)}
+                onClick={() => {
+                  if (key !== windowKey) {
+                    requestId.current++
+                    setErr('')
+                    setResult(null)
+                    setLoading(true)
+                    setWindowKey(key)
+                  }
+                }}
               >
                 {label}
               </button>
@@ -296,6 +324,10 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
         </div>
       </div>
 
+      <p className="subtle hp-source" role="status">
+        {demo ? '演示模式使用模拟样本。' : '采样来自运行控制台的机器。分机部署时，指标与业务 Host 无关。'}
+        {data && <> 最近样本 {fmtTime(data.at)} · {data.samples} 个采样点{loading && ' · 更新中…'}{err && ' · 以下为上次成功数据'}</>}
+      </p>
       {err && (
         <div className="wb-sub-banner" role="alert" style={{ marginBottom: 12 }}>
           宿主机探针读取失败：{err}
@@ -316,9 +348,9 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                 <span className="subtle">{cpu ? `${cpu.cores} 核` : '—'}</span>
               </div>
               <div className="hp-probe-val">
-                {cpu?.used_pct != null ? `${cpu.used_pct.toFixed(1)}%` : '—'}
+                {cpu?.used_pct != null && usablePercentage(cpu.used_pct) ? `${cpu.used_pct.toFixed(1)}%` : '—'}
               </div>
-              {cpu?.used_pct != null && (
+              {cpu?.used_pct != null && usablePercentage(cpu.used_pct) && (
                 <meter
                   className={cpuTone}
                   aria-label="CPU 使用率"
@@ -341,9 +373,9 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                 <span className="subtle">{mem ? fmtBytes(mem.total_bytes) : '—'}</span>
               </div>
               <div className="hp-probe-val">
-                {mem ? `${mem.used_pct.toFixed(1)}%` : '—'}
+                {mem && usablePercentage(mem.used_pct) ? `${mem.used_pct.toFixed(1)}%` : '—'}
               </div>
-              {mem && (
+              {mem && usablePercentage(mem.used_pct) && (
                 <meter
                   className={memTone}
                   aria-label="内存使用率"
@@ -369,9 +401,9 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                 <span className="subtle">{disk ? `${disk.mount} · ${fmtBytes(disk.total_bytes)}` : '—'}</span>
               </div>
               <div className="hp-probe-val">
-                {disk ? `${disk.used_pct.toFixed(1)}%` : '—'}
+                {disk && usablePercentage(disk.used_pct) ? `${disk.used_pct.toFixed(1)}%` : '—'}
               </div>
-              {disk && (
+              {disk && usablePercentage(disk.used_pct) && (
                 <meter
                   className={diskTone}
                   aria-label="磁盘使用率"
@@ -388,24 +420,25 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
             </div>
           </div>
 
-          {/* 2. 流量计费 vs 带宽计费双卡对比 */}
+          {!calc && <p className="subtle ops-note">缺少网卡、有效观测时长或计费数据，暂不估算网络费用。</p>}
+          {calc && <p className="subtle ops-note">按当前窗口的实际观测时长和试算单价折算 30 天。网卡可能包含内网流量，实际费用以服务商账单为准。</p>}
           {tb && bb && calc && (
             <div className="grid-two hp-billing-grid">
               <div className="hp-billing-card">
                 <div className="hp-billing-head">
                   <h3>
                     <ArrowDownUp size={15} />
-                    流量计费（按公网出网流量）
+                    流量估算（按网卡出网量）
                   </h3>
-                  {calc.cheaper === 'traffic' && (
+                  {calc.cheaper === 'traffic' && Number.isFinite(calc.savings) && (
                     <span className="tag ok">更省 ≈ {fmtCny(calc.savings)}/月</span>
                   )}
                 </div>
                 <div className="hp-kv-grid numeric">
                   <div>
-                    <small>窗口出网计费流量</small>
+                    <small>窗口出网流量</small>
                     <b>{fmtBytes(tb.window_tx_bytes)}</b>
-                    <span className="subtle">入网参考 {fmtBytes(tb.window_rx_bytes)}（免费）</span>
+                    <span className="subtle">入网参考 {fmtBytes(tb.window_rx_bytes)}（未计费）</span>
                   </div>
                   <div>
                     <small>折合日 / 月出网</small>
@@ -434,15 +467,16 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                     onChange={(e) => setTrafficPrice(e.target.value)}
                   />
                 </label>
+                {!Number.isFinite(unitPrice) && <span role="alert" className="ops-failure">请填写非负单价，或清空以使用上报单价。</span>}
               </div>
 
               <div className="hp-billing-card">
                 <div className="hp-billing-head">
                   <h3>
                     <Gauge size={15} />
-                    带宽计费（按固定 / 峰值带宽）
+                    带宽估算（固定 / 峰值带宽）
                   </h3>
-                  {calc.cheaper === 'bandwidth' && (
+                  {calc.cheaper === 'bandwidth' && Number.isFinite(calc.savings) && (
                     <span className="tag ok">更省 ≈ {fmtCny(calc.savings)}/月</span>
                   )}
                 </div>
@@ -486,6 +520,8 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                     onChange={(e) => setBwTargetMbps(e.target.value)}
                   />
                 </label>
+                {bwTargetMbps && Number(bwTargetMbps) !== calc.targetMbps &&
+                  <span role="alert" className="ops-failure">请输入 1–1000 的整数，当前试算使用推荐带宽。</span>}
               </div>
             </div>
           )}
@@ -501,7 +537,7 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
                 { key: 'rx_mbps', label: '入网 RX', color: '#08795f' },
               ]}
               refLine={
-                bb && bb.p95_tx_mbps > 0
+                bb && Number.isFinite(bb.p95_tx_mbps) && bb.p95_tx_mbps > 0
                   ? { value: bb.p95_tx_mbps, label: `TX P95 ${bb.p95_tx_mbps.toFixed(2)}M`, color: '#c54744' }
                   : undefined
               }
@@ -518,9 +554,6 @@ export function HostProbePanel({ refreshTick }: { refreshTick?: number }) {
               ]}
             />
           </div>
-          <p className="subtle ops-note" style={{ marginTop: 0 }}>
-            数据直接采自宿主机网卡（<code>/proc/net/dev</code>，含 TCP/TLS 开销，最接近云厂商账单口径）与内核探针（<code>/proc/stat</code>、<code>/proc/meminfo</code>、<code>statvfs</code>），每 30 秒持久化至控制台 SQLite（保留 7 天）。
-          </p>
         </div>
       ) : null}
     </section>

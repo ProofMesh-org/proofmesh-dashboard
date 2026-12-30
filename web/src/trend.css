@@ -75,6 +75,23 @@
 .trend-caption > span + span {
   margin-inline-start: auto;
 }
+.trend-gaps {
+  margin-top: 5px;
+  font-size: 12px;
+  color: #915400;
+}
+.trend-latest {
+  display: flex;
+  gap: 3px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.trend-latest strong {
+  color: var(--ink);
+}
 .trend .empty {
   display: grid;
   place-items: center;
@@ -160,6 +177,8 @@
   font-size: 11px;
   line-height: 1.45;
   text-align: center;
+  overflow-wrap: anywhere;
+  z-index: 1;
 }
 .trend-tip strong {
   display: block;
@@ -174,7 +193,7 @@
   }
   .trend-switch button {
     flex: auto;
-    min-height: 34px;
+    min-height: 36px;
     padding-inline: 3px;
   }
   .trend-caption {
@@ -193,6 +212,18 @@
   }
   .trend-times > span:nth-child(even):not(:last-child),
   .trend-times > span:nth-child(7):not(:last-child) {
+    display: none;
+  }
+}
+@container (max-width: 285px) {
+  .trend-switch {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .trend-switch button:last-child {
+    grid-column: 1 / -1;
+  }
+  .trend-times > span:nth-child(5):not(:last-child) {
     display: none;
   }
 }
