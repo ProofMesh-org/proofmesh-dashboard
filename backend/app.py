@@ -28,6 +28,7 @@ from .host_probe import (
 )
 from .metrics import normalize
 from .ops import ops_summary, redact_secrets
+from .points import PointsUpstream, PolicyUpdate, PoolId, ScoringMode, scoring_status
 from .storage import Store
 from .tools import tools
 from .upstream import Upstream, UpstreamAPIError, UpstreamError
@@ -165,6 +166,13 @@ def create_app(env=None):
         )
     )
     writable = demo or env.get("PM_ALLOW_MAINTENANCE") == "1"
+    points_url = env.get("PM_POINTS_URL", "")
+    points_token = env.get("PM_POINTS_TOKEN", "")
+    if not demo and bool(points_url) != bool(points_token):
+        raise ValueError("Set both PM_POINTS_URL and PM_POINTS_TOKEN")
+    points = (
+        PointsUpstream(points_url, points_token) if not demo and points_url else None
+    )
     cookie = "__Host-pmops" if secure else "pmops"
     sessions = {}
     failures = deque()
@@ -176,7 +184,7 @@ def create_app(env=None):
     probe_sampler = None if demo else HostProbeSampler(env)
     demo_maintenance = False
     actor = "demo" if demo else "operator"
-    secrets_to_scrub = [s for s in (host_token, password) if s]
+    secrets_to_scrub = [s for s in (host_token, password, points_token) if s]
 
     def safe_ops(payload):
         return _public(redact_secrets(payload, secrets_to_scrub))
@@ -296,7 +304,7 @@ def create_app(env=None):
             code = (
                 exc.status if exc.status in (400, 403, 404, 409, 422, 503, 504) else 502
             )
-            detail = exc.detail
+            detail = redact_secrets(exc.detail, secrets_to_scrub)
             if exc.code == "node_not_found":
                 detail = "未找到节点，请核对完整节点 ID"
             return HTTPException(code, detail)
@@ -799,6 +807,83 @@ def create_app(env=None):
                 int(time.time()),
             )
             raise translate_error(exc) from None
+
+    def require_points():
+        if points is None:
+            raise HTTPException(503, "控制台尚未配置积分服务连接")
+        return points
+
+    @app.get("/api/ops/points/scoring-mode")
+    async def points_scoring_mode(request: Request):
+        session(request)
+        require_live("读取计分模式")
+        try:
+            return scoring_status(await upstream.get_settings())
+        except UpstreamError as exc:
+            raise translate_error(exc) from None
+
+    @app.post("/api/ops/points/scoring-mode")
+    async def points_switch_mode(body: ScoringMode, request: Request):
+        require_writable(request)
+        require_live("切换计分模式")
+        payload = {"scoring_mode": body.scoring_mode}
+        if body.expected is not None:
+            payload = {
+                "key": "scoring_mode",
+                "expected": body.expected,
+                "value": body.scoring_mode,
+            }
+        try:
+            result = scoring_status(await upstream.update_setting(payload))
+            if result["scoring_mode"] != body.scoring_mode:
+                raise UpstreamAPIError(502, "Host 未确认计分模式，请刷新核对")
+        except UpstreamError as exc:
+            store.audit("points.scoring_mode", actor, "failed", int(time.time()))
+            raise translate_error(exc) from None
+        store.audit("points.scoring_mode", actor, "success", int(time.time()))
+        return result
+
+    @app.get("/api/ops/points/pools")
+    async def points_pools(request: Request):
+        session(request)
+        try:
+            return safe_ops(await require_points().pools())
+        except UpstreamError as exc:
+            raise translate_error(exc) from None
+
+    @app.get("/api/ops/points/pools/{pool_id}/ledger")
+    async def points_ledger(pool_id: PoolId, request: Request, hours: int = 24):
+        session(request)
+        if hours not in (24, 168):
+            raise HTTPException(422, "时间范围须为 24 小时或 7 天")
+        try:
+            return safe_ops(await require_points().ledger(pool_id, hours))
+        except UpstreamError as exc:
+            raise translate_error(exc) from None
+
+    @app.get("/api/ops/points/experiments")
+    async def points_experiments(request: Request):
+        session(request)
+        try:
+            return safe_ops(await require_points().experiments())
+        except UpstreamError as exc:
+            raise translate_error(exc) from None
+
+    @app.post("/api/ops/points/policy")
+    async def points_update_policy(body: PolicyUpdate, request: Request):
+        require_writable(request)
+        client = require_points()
+        payload = body.model_dump(exclude_none=True)
+        if not payload:
+            raise HTTPException(422, "至少指定一项策略变更")
+        store.audit("points.policy", actor, "requested", int(time.time()))
+        try:
+            result = await client.update_policy(payload)
+        except UpstreamError as exc:
+            store.audit("points.policy", actor, "failed", int(time.time()))
+            raise translate_error(exc) from None
+        store.audit("points.policy", actor, "success", int(time.time()))
+        return safe_ops(result)
 
     dist = ROOT / "web" / "dist"
     if dist.is_dir():

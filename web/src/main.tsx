@@ -8,6 +8,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Coins,
   FileClock,
   KeyRound,
   LayoutGrid,
@@ -28,12 +29,14 @@ import { useMonitor } from './useMonitor'
 import { Home, Usage } from './Overview'
 import { AuditLog, Fleet, serviceNames, serviceStates, Tools } from './Operations'
 import { AccessPage, AttributionPage, ConfigPage, TasksPage } from './Workbench'
+import { PointsPage } from './Points'
 import type { Session } from './types'
 
 const pages = [
   ['home', '运行概览', LayoutGrid, '监控中心'],
   ['usage', '消费分析', ChartNoAxesCombined, null],
   ['fleet', '验证池', Boxes, null],
+  ['points', '积分池与激励实验', Coins, null],
   ['tasks', '任务与提案', ListChecks, '运维操作'],
   ['config', '公告与设置', Megaphone, null],
   ['access', '成员与令牌', KeyRound, null],
@@ -176,7 +179,7 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
   const ops = summary?.data
   const snap = data?.snapshot
   const chart = id === 'home' || id === 'usage'
-  const detail = ['tasks', 'access', 'config', 'attribution'].includes(id)
+  const detail = ['points', 'tasks', 'access', 'config', 'attribution'].includes(id)
   const rangeChanged = chart && result && result.hours !== hours
   const health = snap && sourceHealth(snap.services)
   const stale = snap && freshness(snap.at, now)
@@ -450,11 +453,12 @@ function Console({ session, exit }: { session: Session; exit: () => void }) {
               {id !== 'tools' && <a href="#tools">查看运维</a>}
             </div>
           )}
-          {!result && !overviewError && (
+          {id !== 'points' && !result && !overviewError && (
             <div role="status" className="empty panel">
               正在读取指标…
             </div>
           )}
+          {id === 'points' && <PointsPage session={session} onAuthLost={exit} />}
           {result && (
             <>
               {id === 'home' && <Home {...result} ops={ops} />}
