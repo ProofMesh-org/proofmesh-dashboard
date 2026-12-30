@@ -3,7 +3,7 @@ import test from 'node:test'
 import {
   activeDynamic, adminCountOf, businessRestriction, canReload, correctionReceipt, editableSetting,
   githubPage, githubPath, matchesCorrection, matchesNotice, mergeNotices, noticeKey, noticePayload,
-  readRoles, sameAttribution, sameRoles, validNode, validPriority, validSegment, validateNotice,
+  readRoles, sameAttribution, sameRoles, tasksPage, tasksPath, validNode, validPriority, validSegment, validateNotice,
 } from '../src/opsPolicy.ts'
 
 test('maintenance, demo and read-only sessions cannot authorize business operations', () => {
@@ -159,4 +159,34 @@ test('node ownership is bound to the queried node, latest audit, expected contri
   assert.equal(matchesCorrection(result, { ...result, history }, 'different'), false)
   assert.equal(matchesCorrection(result, { ...result, history: [] }, 'test'), false)
   assert.equal(matchesCorrection(result, { ...result, node_id: 'X', history }, 'test'), false)
+})
+
+test('tasksPath and tasksPage support remote pagination and legacy fallback', () => {
+  assert.equal(tasksPath('all', '', 1), 'ops/tasks?page=1&limit=25&filter=all')
+  assert.equal(
+    tasksPath('ready', ' erdos ', 2, { refresh: true, targetId: 'T-1' }),
+    'ops/tasks?page=2&limit=25&filter=ready&q=erdos&refresh=true&target_id=T-1',
+  )
+  const counts = { all: 13169, proposals: 4, replan: 19, dispatch: 9000, paused: 4169, ready: 1200 }
+  const remote = tasksPage(
+    {
+      tasks: [{ task_id: 'T-26', status: 'ACTIVE', priority: 80, dispatch_enabled: true, open_nodes: 1, leased_nodes: 0, verified_leaves: 0, total_leaves: 1, needs_replan_nodes: 0, pending_replan_proposals: 0 }],
+      total: 13169,
+      filtered: 1200,
+      page: 2,
+      page_size: 25,
+      total_pages: 48,
+      counts,
+      remote_page: true,
+    },
+    'ready',
+    '',
+    2,
+  )
+  assert.equal(remote.total, 13169)
+  assert.equal(remote.filtered, 1200)
+  assert.equal(remote.curPage, 2)
+  assert.equal(remote.totalPages, 48)
+  assert.deepEqual(remote.counts, counts)
+  assert.equal(remote.slice.length, 1)
 })

@@ -1,4 +1,7 @@
-import type { AdminNodeDetail, BusinessAction, GithubData, NoticeItem, OpsConfigData, Session, SettingEntry, TokenRow } from './types'
+import type {
+  AdminNodeDetail, BusinessAction, GithubData, NoticeItem, OpsConfigData, Session,
+  SettingEntry, TaskCounts, TaskFilter, TaskItem, TasksData, TokenRow,
+} from './types'
 
 const actionName: Record<BusinessAction, string> = {
   'task.policy': '任务策略', 'token.trust': '授予可信权限', 'token.untrust': '取消可信权限',
@@ -68,6 +71,82 @@ export function activeDynamic(token: TokenRow, now = Date.now() / 1000) {
 }
 
 export const MEMBER_PAGE_SIZE = 20
+export const TASK_PAGE_SIZE = 25
+
+export function tasksPath(
+  filter: TaskFilter = 'all',
+  query = '',
+  page = 1,
+  opts?: { refresh?: boolean; targetId?: string },
+) {
+  const params = new URLSearchParams({
+    page: String(Math.max(1, page)),
+    limit: String(TASK_PAGE_SIZE),
+    filter,
+  })
+  const needle = query.trim()
+  if (needle) params.set('q', needle)
+  if (opts?.refresh) params.set('refresh', 'true')
+  if (opts?.targetId) params.set('target_id', opts.targetId)
+  return 'ops/tasks?' + params.toString()
+}
+
+export function tasksPage(data: TasksData | null, filter: TaskFilter, query: string, page: number) {
+  const rows = data?.tasks ?? []
+  if (data?.remote_page === true && data.counts && validVersion(data.total) && validVersion(data.filtered)) {
+    const totalPages = validVersion(data.total_pages) && data.total_pages > 0
+      ? data.total_pages
+      : Math.max(1, Math.ceil(data.filtered / TASK_PAGE_SIZE))
+    const curPage = validVersion(data.page) && data.page > 0 ? Math.min(data.page, totalPages) : Math.min(page, totalPages)
+    return {
+      slice: rows,
+      counts: data.counts,
+      total: data.total,
+      filtered: data.filtered,
+      totalPages,
+      curPage,
+    }
+  }
+  const counts: TaskCounts = {
+    all: rows.length,
+    proposals: rows.filter((t) => (t.pending_replan_proposals ?? 0) > 0).length,
+    replan: rows.filter((t) => (t.needs_replan_nodes ?? 0) > 0).length,
+    dispatch: rows.filter((t) => t.dispatch_enabled === true && !t.catalogue_paused).length,
+    paused: rows.filter((t) => t.catalogue_paused || t.dispatch_enabled === false).length,
+    ready: rows.filter((t) => t.solvability?.ready).length,
+  }
+  const q = query.trim().toLowerCase()
+  const matched = rows
+    .filter((t) => {
+      if (filter === 'proposals' && !(t.pending_replan_proposals > 0)) return false
+      if (filter === 'replan' && !(t.needs_replan_nodes > 0)) return false
+      if (filter === 'dispatch' && (t.dispatch_enabled !== true || t.catalogue_paused)) return false
+      if (filter === 'paused' && !t.catalogue_paused && t.dispatch_enabled !== false) return false
+      if (filter === 'ready' && !t.solvability?.ready) return false
+      if (!q) return true
+      return (
+        t.task_id.toLowerCase().includes(q) ||
+        (t.module_name ?? '').toLowerCase().includes(q) ||
+        (t.owner_planner ?? '').toLowerCase().includes(q) ||
+        (t.tags ?? []).some((tag) => tag.toLowerCase().includes(q))
+      )
+    })
+    .sort(
+      (a, b) =>
+        (b.pending_replan_proposals ?? 0) - (a.pending_replan_proposals ?? 0) ||
+        (b.priority ?? 0) - (a.priority ?? 0),
+    )
+  const totalPages = Math.max(1, Math.ceil(matched.length / TASK_PAGE_SIZE))
+  const curPage = Math.min(page, totalPages)
+  return {
+    slice: matched.slice((curPage - 1) * TASK_PAGE_SIZE, curPage * TASK_PAGE_SIZE),
+    counts,
+    total: rows.length,
+    filtered: matched.length,
+    totalPages,
+    curPage,
+  }
+}
 
 export function githubPath(query = '', page = 1) {
   if (!query && page === 1) return 'ops/github'

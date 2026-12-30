@@ -260,3 +260,95 @@ class OpsApiTests(unittest.TestCase):
         ):
             r = self.client.post(path, json=body, headers={"Origin": ORIGIN})
             self.assertEqual(r.status_code, 403, path)
+
+    def test_ops_tasks_projection_pagination_and_cache_invalidation(self):
+        self.host.get_tasks.return_value = [
+            {
+                "task_id": "T-low",
+                "module_name": "Alpha.Low",
+                "status": "ACTIVE",
+                "priority": 10,
+                "dispatch_enabled": True,
+                "catalogue_paused": False,
+                "pending_replan_proposals": 0,
+                "needs_replan_nodes": 0,
+                "tags": ["nt"],
+                "solvability": {"ready": True, "blockers": ["huge" * 500]},
+                "solvability_tags": ["extra" * 200],
+            },
+            {
+                "task_id": "T-prop",
+                "module_name": "Beta.Prop",
+                "status": "ACTIVE",
+                "priority": 50,
+                "dispatch_enabled": False,
+                "catalogue_paused": True,
+                "pending_replan_proposals": 2,
+                "needs_replan_nodes": 1,
+                "owner_planner": "alice",
+                "solvability": {"ready": False, "blockers": ["b"]},
+            },
+            {
+                "task_id": "T-high",
+                "module_name": "Gamma.High",
+                "status": "ACTIVE",
+                "priority": 90,
+                "dispatch_enabled": True,
+                "catalogue_paused": False,
+                "pending_replan_proposals": 0,
+                "needs_replan_nodes": 3,
+                "solvability": {"ready": True},
+            },
+        ]
+        self.host.update_task_policy.return_value = {
+            "task_id": "T-low",
+            "dispatch_enabled": False,
+        }
+        self.start()
+
+        page1 = self.client.get("/api/ops/tasks?page=1&limit=2&filter=all").json()
+        self.assertTrue(page1["remote_page"])
+        self.assertEqual(page1["total"], 3)
+        self.assertEqual(page1["filtered"], 3)
+        self.assertEqual(page1["total_pages"], 2)
+        self.assertEqual([t["task_id"] for t in page1["tasks"]], ["T-prop", "T-high"])
+        self.assertEqual(page1["tasks"][0]["solvability"], {"ready": False})
+        self.assertNotIn("solvability_tags", page1["tasks"][1])
+        self.assertEqual(
+            page1["counts"],
+            {
+                "all": 3,
+                "proposals": 1,
+                "replan": 2,
+                "dispatch": 2,
+                "paused": 1,
+                "ready": 2,
+            },
+        )
+
+        # Cached second page does not hit upstream again, while target_id still resolves off-page task
+        page2 = self.client.get(
+            "/api/ops/tasks?page=2&limit=2&filter=all&target_id=T-prop"
+        ).json()
+        self.assertEqual([t["task_id"] for t in page2["tasks"]], ["T-low"])
+        self.assertEqual(page2["target"]["task_id"], "T-prop")
+        self.assertEqual(self.host.get_tasks.await_count, 1)
+
+        # Filter + search
+        filtered = self.client.get(
+            "/api/ops/tasks?page=1&limit=25&filter=ready&q=alpha"
+        ).json()
+        self.assertEqual(filtered["filtered"], 1)
+        self.assertEqual(filtered["tasks"][0]["task_id"], "T-low")
+
+        # Policy mutation invalidates tasks cache
+        self.assertEqual(
+            self.client.post(
+                "/api/ops/tasks/T-low/policy",
+                json={"dispatch_enabled": False},
+                headers={"Origin": ORIGIN},
+            ).status_code,
+            200,
+        )
+        self.client.get("/api/ops/tasks?page=1&limit=2&filter=all")
+        self.assertEqual(self.host.get_tasks.await_count, 2)

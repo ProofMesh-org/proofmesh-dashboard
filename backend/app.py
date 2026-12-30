@@ -27,7 +27,13 @@ from .host_probe import (
     summarize_billing,
 )
 from .metrics import normalize
-from .ops import ops_summary, redact_secrets
+from .ops import (
+    TASK_FILTERS,
+    compact_tasks,
+    ops_summary,
+    query_tasks_page,
+    redact_secrets,
+)
 from .points import PointsUpstream, PolicyUpdate, PoolId, ScoringMode, scoring_status
 from .storage import Store
 from .tools import tools
@@ -185,6 +191,30 @@ def create_app(env=None):
     demo_maintenance = False
     actor = "demo" if demo else "operator"
     secrets_to_scrub = [s for s in (host_token, password, points_token) if s]
+    tasks_lock = asyncio.Lock()
+    tasks_cache_rows: list[dict] | None = None
+    tasks_cache_at = 0.0
+    tasks_cache_ttl = 5.0
+
+    def invalidate_tasks_cache() -> None:
+        nonlocal tasks_cache_rows, tasks_cache_at
+        tasks_cache_rows = None
+        tasks_cache_at = 0.0
+
+    async def load_compact_tasks(force: bool = False) -> list[dict]:
+        nonlocal tasks_cache_rows, tasks_cache_at
+        async with tasks_lock:
+            now_mono = time.monotonic()
+            if (
+                not force
+                and tasks_cache_rows is not None
+                and (now_mono - tasks_cache_at) < tasks_cache_ttl
+            ):
+                return tasks_cache_rows
+            rows = compact_tasks(await upstream.get_tasks())
+            tasks_cache_rows = rows
+            tasks_cache_at = time.monotonic()
+            return rows
 
     def safe_ops(payload):
         return _public(redact_secrets(payload, secrets_to_scrub))
@@ -477,13 +507,39 @@ def create_app(env=None):
         return safe_ops(payload)
 
     @app.get("/api/ops/tasks")
-    async def ops_tasks(request: Request):
+    async def ops_tasks(
+        request: Request,
+        page: int = 1,
+        limit: int | None = None,
+        filter: str = "all",
+        q: str = "",
+        refresh: bool = False,
+        target_id: str = "",
+    ):
         session(request)
+        if filter not in TASK_FILTERS or page < 1 or (limit is not None and not 1 <= limit <= 100):
+            raise HTTPException(422, "请求参数错误")
         if demo:
-            return {"tasks": []}
+            return query_tasks_page(
+                [],
+                filter_key=filter,
+                q=q[:128],
+                page=page,
+                limit=limit,
+                target_id=target_id[:128],
+            )
         try:
-            tasks = await upstream.get_tasks()
-            return safe_ops({"tasks": tasks})
+            tasks = await load_compact_tasks(force=refresh)
+            return safe_ops(
+                query_tasks_page(
+                    tasks,
+                    filter_key=filter,
+                    q=q[:128],
+                    page=page,
+                    limit=limit,
+                    target_id=target_id[:128],
+                )
+            )
         except (UpstreamError, ValueError) as exc:
             raise translate_error(exc) from None
 
@@ -496,6 +552,7 @@ def create_app(env=None):
             raise HTTPException(422, "至少需要提供一项策略变更")
         try:
             result = await upstream.update_task_policy(task_id, payload)
+            invalidate_tasks_cache()
             store.audit("task.policy", actor, "success", int(time.time()))
             return safe_ops(result)
         except (UpstreamError, ValueError) as exc:
@@ -531,6 +588,7 @@ def create_app(env=None):
             result = await upstream.review_proposal(
                 task_id, proposal_id, body.model_dump()
             )
+            invalidate_tasks_cache()
             store.audit(action, actor, "success", int(time.time()))
             async with lock:
                 await collect()

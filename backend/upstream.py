@@ -24,7 +24,9 @@ _LEGACY = {
     "breaker": "/api/goldbach/task-breaker",
 }
 _MAX_BYTES = 4 * 1024 * 1024
+_TASKS_MAX_BYTES = 64 * 1024 * 1024
 _DEADLINE = 18.0
+_TASKS_DEADLINE = 30.0
 _SEGMENT = re.compile(r"[A-Za-z0-9._:@+-]{1,128}")
 
 
@@ -97,16 +99,19 @@ def _echoes_token(value, token: str) -> bool:
     return isinstance(value, str) and token in value
 
 
-async def _decode(response: httpx.Response) -> dict | list:
+async def _decode(
+    response: httpx.Response, *, max_bytes: int | None = None
+) -> dict | list:
     # Request identity encoding and reject compressed replies before decoding,
     # so even a small compressed stream cannot expand past the body limit.
+    limit = _MAX_BYTES if max_bytes is None else max_bytes
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise UpstreamError("invalid_response")
-    if int(response.headers.get("content-length", "0")) > _MAX_BYTES:
+    if int(response.headers.get("content-length", "0")) > limit:
         raise UpstreamError("too_large")
     body = bytearray()
     async for chunk in response.aiter_bytes():
-        if len(body) + len(chunk) > _MAX_BYTES:
+        if len(body) + len(chunk) > limit:
             raise UpstreamError("too_large")
         body.extend(chunk)
     data = json.loads(body, parse_constant=_finite, parse_float=_finite)
@@ -184,14 +189,21 @@ class Upstream:
         )
 
     async def _call(
-        self, method: str, path: str, payload: dict | None = None
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        max_bytes: int | None = None,
+        deadline: float | None = None,
     ) -> dict | list:
+        budget = _DEADLINE if deadline is None else deadline
         try:
             async with self._client() as client:
-                async with asyncio.timeout(_DEADLINE):
+                async with asyncio.timeout(budget):
                     async with client.stream(method, path, json=payload) as response:
                         if 200 <= response.status_code < 300:
-                            data = await _decode(response)
+                            data = await _decode(response, max_bytes=max_bytes)
                             if _echoes_token(data, self._token):
                                 raise UpstreamAPIError(502, "上游响应包含异常凭据")
                             return data
@@ -210,7 +222,11 @@ class Upstream:
             raise UpstreamAPIError(504, "Host 请求超时，请刷新核对实际状态") from None
         except (httpx.HTTPError, httpx.InvalidURL, OSError):
             raise UpstreamAPIError(502, "无法连接 ProofMesh Host") from None
-        except (ValueError, RecursionError, UpstreamError):
+        except UpstreamError as exc:
+            if str(exc) == "too_large":
+                raise UpstreamAPIError(502, "Host 响应体积超限") from None
+            raise UpstreamAPIError(502, "Host 响应格式异常") from None
+        except (ValueError, RecursionError):
             raise UpstreamAPIError(502, "Host 响应格式异常") from None
 
     async def fetch(self) -> dict:
@@ -250,7 +266,12 @@ class Upstream:
     # --- Interactive Admin Operations (ProofMesh v4.4+) ---
 
     async def get_tasks(self) -> list:
-        res = await self._call("GET", "/api/tasks")
+        res = await self._call(
+            "GET",
+            "/api/tasks",
+            max_bytes=_TASKS_MAX_BYTES,
+            deadline=_TASKS_DEADLINE,
+        )
         return res if isinstance(res, list) else []
 
     async def update_task_policy(self, task_id: str, payload: dict) -> dict:
