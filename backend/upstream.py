@@ -333,6 +333,30 @@ class Upstream:
         res = await self._call("POST", "/api/admin/settings", payload)
         return res if isinstance(res, dict) else {}
 
+    async def get_model_tiers(self) -> list[dict]:
+        """Read only the global directory. Never forward unprojected Host data."""
+        res = await self._call("GET", "/api/admin/model-tiers")
+        rows = res.get("models") if isinstance(res, dict) else None
+        if not isinstance(rows, list):
+            raise UpstreamAPIError(502, "Host 模型目录格式异常")
+        models = []
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("model_id"), str)
+                or not row["model_id"].strip()
+                or row.get("tier") not in ("S", "A", "B", "C", "U")
+                or not isinstance(row.get("aliases"), list)
+                or not all(isinstance(a, str) for a in row["aliases"])
+                or not isinstance(row.get("version"), str)
+                or not row["version"].strip()
+            ):
+                raise UpstreamAPIError(502, "Host 模型目录条目格式异常")
+            models.append(
+                {key: row[key] for key in ("model_id", "tier", "aliases", "version")}
+            )
+        return models
+
     async def reload_model_tiers(self) -> dict:
         res = await self._call("POST", "/api/admin/model-tiers/reload", {})
         return res if isinstance(res, dict) else {}

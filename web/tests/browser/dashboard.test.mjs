@@ -122,6 +122,53 @@ for (const width of [1440, 390, 320]) {
   })
 }
 
+test('Read-only model catalog loads on demand, filters locally and tolerates legacy Hosts', async (t) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+  t.after(() => page.close())
+  page.setDefaultTimeout(5000)
+  await page.route('**/api/session', async (route) => route.fulfill({
+    response: await route.fetch(),
+    json: { authenticated: true, mode: 'live', writable: false, csrf: 'fixture-csrf' },
+  }))
+  await page.route('**/api/ops/config', route => route.fulfill({ json: {
+    settings: {}, site_notices: [], broadcast_notices: [], controls: [], persistent: true,
+    deployment: [{ label: '全局模型目录条数', value: '2', source: 'PostgreSQL' }],
+  } }))
+  const requests = []
+  await page.route('**/api/ops/model-tiers', route => {
+    requests.push(route.request().method())
+    if (requests.length === 2) return route.fulfill({
+      status: 405, json: { detail: '当前 Host 未提供全局模型目录接口，其他设置仍可查看' },
+    })
+    return route.fulfill({ json: { models: requests.length > 2 ? [] : [
+      { model_id: 'model-one', tier: 'S', aliases: ['First'], version: '9007199254740993' },
+      { model_id: 'model-two', tier: 'U', aliases: [], version: '2' },
+    ] } })
+  })
+  await page.goto(base + '/#config')
+  const panel = page.getByRole('region', { name: '全局模型目录' })
+  await panel.waitFor()
+  assert.deepEqual(requests, [])
+  await panel.getByRole('button', { name: '读取目录' }).click()
+  await panel.getByText('9007199254740993').waitFor()
+  await panel.getByRole('searchbox').fill(' first ')
+  assert.equal(await panel.locator('tbody tr').count(), 1)
+  await panel.getByRole('combobox', { name: '模型档位' }).selectOption('U')
+  await panel.getByText('没有匹配的模型').waitFor()
+  await panel.getByRole('searchbox').fill('MODEL-')
+  await panel.getByText('model-two').waitFor()
+  assert.equal(await panel.locator('tbody tr').count(), 1)
+  assert.deepEqual(requests, ['GET'])
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))
+  await panel.getByRole('button', { name: '刷新目录' }).click()
+  await panel.getByText(/未提供全局模型目录/).waitFor()
+  assert.equal(await panel.getByRole('table').count(), 0)
+  await page.getByRole('cell', { name: '全局模型目录条数' }).waitFor()
+  await panel.getByRole('button').click()
+  await panel.getByText('全局模型目录为空').waitFor()
+  assert.deepEqual(requests, ['GET', 'GET', 'GET'])
+})
+
 test('Points console renders live data and switches Host with the observed version', async (t) => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
   t.after(() => page.close())
