@@ -314,6 +314,23 @@
 .wb-toolbar .search input {
   width: 100%;
 }
+.wb-catalog-form {
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fbfcff;
+}
+.wb-cutover-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.wb-catalog-actions {
+  flex-wrap: nowrap;
+}
 @media (max-width: 820px) {
   .wb-form-grid {
     grid-template-columns: minmax(0, 1fr);

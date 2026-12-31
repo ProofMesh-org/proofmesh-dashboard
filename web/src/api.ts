@@ -1,10 +1,17 @@
 export class Failure extends Error {
   status = 0
+  code = ''
 }
 
-export async function api<T>(path: string, body?: object, csrf?: string): Promise<T> {
+export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE'
+
+export async function apiRequest<T>(
+  path: string,
+  options: { method?: HttpMethod; body?: object; csrf?: string } = {},
+): Promise<T> {
+  const { method = options.body !== undefined ? 'POST' : 'GET', body, csrf } = options
   const response = await fetch('/api/' + path, {
-    method: body !== undefined ? 'POST' : 'GET',
+    method,
     headers: {
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
@@ -12,13 +19,27 @@ export async function api<T>(path: string, body?: object, csrf?: string): Promis
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(30000),
   })
+  if (response.status === 204 || response.status === 205) {
+    return undefined as T
+  }
   const result = await response.json().catch(() => null)
   if (!response.ok || result == null) {
-    const err = new Failure(typeof result?.detail === 'string' ? result.detail : `请求失败 (HTTP ${response.status})`)
+    const code = typeof result?.error === 'string' ? result.error : ''
+    const detail = typeof result?.detail === 'string' ? result.detail : ''
+    const err = new Failure(detail || code || `请求失败 (HTTP ${response.status})`)
     err.status = response.status
+    err.code = code
     throw err
   }
   return result
+}
+
+export async function api<T>(path: string, body?: object, csrf?: string): Promise<T> {
+  return apiRequest<T>(path, {
+    method: body !== undefined ? 'POST' : 'GET',
+    body,
+    csrf,
+  })
 }
 
 export function errorMessage(e: unknown) {

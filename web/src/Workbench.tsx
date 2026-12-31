@@ -12,6 +12,7 @@ import {
   Users,
 } from 'lucide-react'
 import { api, errorMessage, Failure, fmtTime } from './api'
+import { ModelCatalogPanel } from './ModelCatalogPanel'
 import type {
   AdminNodeDetail,
   BusinessAction,
@@ -1105,6 +1106,7 @@ export function ConfigPage(props: PageProps) {
           )}
         </section>
       </div>
+      <ModelCatalogPanel session={session} onAuthLost={onAuthLost} onCatalogChanged={() => void loadConfig()} />
     </div>
   )
 }
