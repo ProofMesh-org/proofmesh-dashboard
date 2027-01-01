@@ -12,6 +12,7 @@ import {
   Users,
 } from 'lucide-react'
 import { api, errorMessage, Failure, fmtTime } from './api'
+import { ModelCatalogPanel } from './ModelCatalogPanel'
 import type {
   AdminNodeDetail,
   BusinessAction,
@@ -617,78 +618,6 @@ const SETTING_LABELS: Record<string, string> = {
   planner_can_create_tasks: '成员 Planner 建题权限',
 }
 
-type ModelTier = { model_id: string; tier: string; aliases: string[]; version: string }
-
-function ModelCatalog({ session, onAuthLost }: Pick<PageProps, 'session' | 'onAuthLost'>) {
-  const detail = useDetail<{ models: ModelTier[] }>(onAuthLost)
-  const [query, setQuery] = useState('')
-  const [tier, setTier] = useState('')
-  const models = detail.ready ? detail.data?.models : undefined
-  const needle = query.trim().toLowerCase()
-  const visible = models?.filter(row =>
-    (!tier || row.tier === tier) &&
-    (!needle || [row.model_id, ...row.aliases].some(name => name.toLowerCase().includes(needle))),
-  )
-
-  function load() {
-    return detail.read(() => api<{ models: ModelTier[] }>('ops/model-tiers'), result =>
-      Array.isArray(result.models) && result.models.every(row =>
-        typeof row?.model_id === 'string' && typeof row.tier === 'string' && typeof row.version === 'string' &&
-        Array.isArray(row.aliases) && row.aliases.every(alias => typeof alias === 'string')))
-  }
-
-  return (
-    <section className="panel" aria-label="全局模型目录">
-      <div className="panel-head">
-        <h2><ListChecks size={18} />全局模型目录</h2>
-        {session.mode === 'live' &&
-          <button type="button" className="btn sm" disabled={detail.loading} onClick={() => void load()}>
-            <RefreshCw size={14} className={detail.loading ? 'rotate' : ''} />
-            {detail.loading ? '读取中…' : detail.receivedAt ? '刷新目录' : '读取目录'}
-          </button>}
-      </div>
-      <p className="wb-guide">
-        {session.mode === 'demo' ? '演示环境未连接 Host，无法读取模型目录。' :
-          '这里只展示全局目录。成员精确规则优先，其次是全局精确规则、全局通配符和基础目录。成员实际档位可能不同。'}
-      </p>
-      {detail.error && <div className="wb-sub-banner" role="alert">{detail.error}</div>}
-      {models && visible && (
-        <>
-          <div className="wb-toolbar">
-            <label className="search">
-              <Search size={16} />
-              <input type="search" aria-label="搜索模型 ID 或别名" placeholder="搜索模型 ID 或别名"
-                value={query} onChange={e => setQuery(e.target.value)} />
-            </label>
-            <select aria-label="模型档位" className="btn sm" value={tier} onChange={e => setTier(e.target.value)}>
-              <option value="">全部档位</option>
-              {['S', 'A', 'B', 'C', 'U'].map(value => <option key={value}>{value}</option>)}
-            </select>
-            <span className="subtle" role="status">显示 {visible.length} / {models.length} 条 · 读取于 {fmtTime(detail.receivedAt)}</span>
-          </div>
-          {visible.length ? (
-            <div className="table-scroll">
-              <table className="data-table" aria-label="全局模型档位">
-                <thead><tr><th>模型 ID</th><th>档位</th><th>别名</th><th>条目版本</th></tr></thead>
-                <tbody>
-                  {visible.map(row => (
-                    <tr key={row.model_id}>
-                      <td className="wb-wrap"><code>{row.model_id}</code></td>
-                      <td><span className="tag">{row.tier}</span></td>
-                      <td className="wb-wrap">{row.aliases.join('、') || '—'}</td>
-                      <td className="wb-wrap"><code>{row.version}</code></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : <div className="empty">{models.length ? '没有匹配的模型' : '全局模型目录为空'}</div>}
-        </>
-      )}
-    </section>
-  )
-}
-
 export function ConfigPage(props: PageProps) {
   const { session, onAuthLost } = props
   const detail = useDetail<OpsConfigData>(onAuthLost)
@@ -1177,7 +1106,7 @@ export function ConfigPage(props: PageProps) {
           )}
         </section>
       </div>
-      <ModelCatalog session={session} onAuthLost={onAuthLost} />
+      <ModelCatalogPanel session={session} onAuthLost={onAuthLost} onCatalogChanged={() => void loadConfig()} />
     </div>
   )
 }
