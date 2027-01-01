@@ -494,8 +494,11 @@ def create_app(env=None):
                 latest = last_probe
                 end = int(latest["at"])
                 start = end - window_seconds
-                series = store.host_probe_series(start - step + 1, end, step)
-                payload = summarize_billing(
+                # Read every in-window counter before downsampling for the chart.
+                # Keep the larger seven-day scan off the event loop.
+                series = await asyncio.to_thread(store.host_probe_series, start, end, 1)
+                payload = await asyncio.to_thread(
+                    summarize_billing,
                     series,
                     latest,
                     window_key=window,
