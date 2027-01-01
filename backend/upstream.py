@@ -55,6 +55,18 @@ def _segment(value: str, label: str = "id") -> str:
     return quote(value, safe="")
 
 
+def _model_tier_path(model_id: str, version: str) -> str:
+    # ASGI decodes %2F. Keep a qualified model name in one Host path segment.
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.+:/-]{0,95}", model_id) or any(
+        part in ("", ".", "..") for part in model_id.split("/")
+    ):
+        raise ValueError("invalid model_id")
+    return (
+        f"/api/admin/model-tiers/{quote(model_id, safe='')}"
+        f"?version={_segment(version, 'version')}"
+    )
+
+
 def _origin(value: str) -> httpx.URL:
     # Accept a bare origin only, including bracketed IPv6. Never allow
     # userinfo, escaped host names, fragments, or caller-supplied paths.
@@ -100,7 +112,7 @@ def _echoes_token(value, token: str) -> bool:
 
 
 async def _decode(
-    response: httpx.Response, *, max_bytes: int | None = None
+    response: httpx.Response, *, max_bytes: int | None = None, allow_empty: bool = False
 ) -> dict | list:
     # Request identity encoding and reject compressed replies before decoding,
     # so even a small compressed stream cannot expand past the body limit.
@@ -114,6 +126,8 @@ async def _decode(
         if len(body) + len(chunk) > limit:
             raise UpstreamError("too_large")
         body.extend(chunk)
+    if allow_empty and not body:
+        return {}
     data = json.loads(body, parse_constant=_finite, parse_float=_finite)
     if not isinstance(data, (dict, list)):
         raise UpstreamError("invalid_response")
@@ -202,8 +216,20 @@ class Upstream:
             async with self._client() as client:
                 async with asyncio.timeout(budget):
                     async with client.stream(method, path, json=payload) as response:
-                        if 200 <= response.status_code < 300:
-                            data = await _decode(response, max_bytes=max_bytes)
+                        status = response.status_code
+                        if status in (204, 205):
+                            return {}
+                        if 200 <= status < 300:
+                            # Do not report an asynchronous or partial CAS as committed.
+                            if (method == "DELETE" and status != 200) or (
+                                method == "PUT" and status not in (200, 201)
+                            ):
+                                raise UpstreamError("invalid_response")
+                            data = await _decode(
+                                response,
+                                max_bytes=max_bytes,
+                                allow_empty=method == "DELETE",
+                            )
                             if _echoes_token(data, self._token):
                                 raise UpstreamAPIError(502, "上游响应包含异常凭据")
                             return data
@@ -212,10 +238,8 @@ class Upstream:
                             err_body = await _decode(response)
                         except (ValueError, RecursionError, UpstreamError):
                             err_body = None
-                        code, detail = _safe_error_detail(
-                            err_body, self._token, response.status_code
-                        )
-                        raise UpstreamAPIError(response.status_code, detail, code)
+                        code, detail = _safe_error_detail(err_body, self._token, status)
+                        raise UpstreamAPIError(status, detail, code)
         except UpstreamAPIError:
             raise
         except (TimeoutError, httpx.TimeoutException):
@@ -360,6 +384,29 @@ class Upstream:
     async def reload_model_tiers(self) -> dict:
         res = await self._call("POST", "/api/admin/model-tiers/reload", {})
         return res if isinstance(res, dict) else {}
+
+    async def put_model_tier(self, model_id: str, version: str, payload: dict) -> dict:
+        path = _model_tier_path(model_id, version)
+        saved = await self._call("PUT", path, payload)
+        # A write receipt must identify the saved row and supply its next CAS token.
+        if (
+            not isinstance(saved, dict)
+            or saved.get("model_id") != model_id
+            or saved.get("tier") != payload["tier"]
+            or saved.get("aliases") != payload["aliases"]
+            or not isinstance(saved.get("version"), str)
+            or not saved["version"].strip()
+            or saved["version"] == "new"
+        ):
+            raise UpstreamAPIError(502, "Host 模型目录保存回执异常")
+        return {k: saved[k] for k in ("model_id", "tier", "aliases", "version")}
+
+    async def delete_model_tier(self, model_id: str, version: str) -> None:
+        if version == "new":
+            raise ValueError("delete requires an existing version")
+        path = _model_tier_path(model_id, version)
+        if await self._call("DELETE", path) != {}:
+            raise UpstreamAPIError(502, "Host 模型目录删除回执异常")
 
     async def github_admin(self, payload: dict) -> dict:
         res = await self._call("POST", "/api/admin/github", payload)

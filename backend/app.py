@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -99,6 +99,12 @@ class UpdateSettingReq(BaseModel):
     key: str = Field(min_length=1, max_length=128)
     expected: Any = None
     value: Any = None
+
+
+class ModelTierReq(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    tier: Literal["S", "A", "B", "C", "U"]
+    aliases: list[str]
 
 
 class GithubRolesReq(BaseModel):
@@ -280,15 +286,30 @@ def create_app(env=None):
         if request.headers.get("host", "").lower() != url.netloc.lower():
             return JSONResponse({"detail": "主机名不匹配"}, status_code=400)
         if request.method not in ("GET", "HEAD"):
-            if (
-                request.headers.get("origin") != origin
-                or request.headers.get("content-type", "").split(";")[0].strip()
-                != "application/json"
+            content_type = request.headers.get("content-type", "").split(";")[0].strip()
+            length = request.headers.get("content-length", "")
+            # A bodyless DELETE may omit both entity headers. Origin and CSRF
+            # checks still apply, and a streamed request is not bodyless.
+            empty_delete = (
+                request.method == "DELETE"
+                and request.url.path.startswith("/api/ops/model-tiers/")
+                and length in ("", "0")
+                and "transfer-encoding" not in request.headers
+            )
+            if request.headers.get("origin") != origin or (
+                content_type != "application/json"
+                and not (empty_delete and not content_type)
             ):
                 return JSONResponse({"detail": "仅允许同源 JSON 操作"}, status_code=403)
             limit = 16384 if request.url.path.startswith("/api/ops/") else 4096
-            length = request.headers.get("content-length", "")
-            if not length.isdecimal() or len(length) > 6 or int(length) > limit:
+            if empty_delete:
+                # Do not buffer an unbounded body when no length was supplied.
+                async for chunk in request.stream():
+                    if chunk:
+                        return JSONResponse(
+                            {"detail": "请求体过大或缺少长度"}, status_code=413
+                        )
+            elif not length.isdecimal() or len(length) > 6 or int(length) > limit:
                 return JSONResponse({"detail": "请求体过大或缺少长度"}, status_code=413)
         response = await call_next(request)
         response.headers.update(
@@ -853,6 +874,49 @@ def create_app(env=None):
         except (UpstreamError, ValueError) as exc:
             store.audit("tiers.reload", actor, "failed", int(time.time()))
             raise translate_error(exc) from None
+
+    @app.api_route("/api/ops/model-tiers/{model_id:path}", methods=["PUT", "DELETE"])
+    async def ops_write_model_tier(model_id: str, request: Request):
+        require_writable(request)
+        require_live("修改模型目录")
+        action = "tiers.put" if request.method == "PUT" else "tiers.delete"
+        try:
+            # A qualified ID must arrive as one URL segment, decoded exactly once.
+            raw_path = request.scope.get("raw_path")
+            if raw_path and unquote(raw_path.rsplit(b"/", 1)[-1]) != model_id:
+                raise ValueError("ambiguous model_id")
+            params = request.query_params.multi_items()
+            if len(params) != 1 or params[0][0] != "version":
+                raise ValueError("expected exactly one version")
+            version = params[0][1]
+            raw = await request.body()
+            if request.method == "PUT":
+                body = ModelTierReq.model_validate_json(raw)
+                saved = await upstream.put_model_tier(
+                    model_id, version, body.model_dump()
+                )
+                response = safe_ops(saved)
+            else:
+                if raw and raw.strip() != b"{}":
+                    raise ValueError("unexpected delete payload")
+                await upstream.delete_model_tier(model_id, version)
+                response = Response(status_code=204)
+        except (UpstreamError, ValueError) as exc:
+            status = getattr(exc, "status", None)
+            store.audit(
+                action,
+                actor,
+                "conflict" if status == 409 else "failed",
+                int(time.time()),
+            )
+            if isinstance(exc, UpstreamAPIError) and 400 <= exc.status < 600:
+                error = {"detail": exc.detail}
+                if exc.code:
+                    error["error"] = exc.code
+                return JSONResponse(safe_ops(error), status_code=exc.status)
+            raise translate_error(exc) from None
+        store.audit(action, actor, "success", int(time.time()))
+        return response
 
     @app.get("/api/ops/nodes/{node_id}")
     async def ops_get_node(node_id: str, request: Request):
