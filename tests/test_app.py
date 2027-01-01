@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.app import TTL, UpstreamError, create_app
+from backend.upstream import UpstreamAPIError
 
 ORIGIN = "https://console.invalid"
 LIVE = {
@@ -134,6 +135,47 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.overview()["interval"], 900)
         self.host.fetch.assert_awaited_once()
         self.host.maintenance.assert_not_awaited()
+
+    def test_model_catalog_requires_session_and_is_read_only(self):
+        path = "/api/ops/model-tiers"
+        self.start()
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.host.get_model_tiers.assert_not_awaited()
+        self.assertFalse(self.login().json()["writable"])
+        row = {
+            "model_id": "sample",
+            "tier": "A",
+            "aliases": [LIVE["PM_CONSOLE_PASSWORD"]],
+            "version": "9007199254740993",
+        }
+        self.host.get_model_tiers.return_value = [row]
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(), {"models": [{**row, "aliases": ["[REDACTED]"]}]}
+        )
+        self.host.get_model_tiers.assert_awaited_once_with()
+        self.writable()
+        self.assertEqual(self.client.get(path).status_code, 200)
+        self.host.reload_model_tiers.assert_not_awaited()
+
+    def test_model_catalog_demo_and_legacy_host(self):
+        path = "/api/ops/model-tiers"
+        self.start({"PM_CONSOLE_ORIGIN": ORIGIN})
+        self.client.get("/api/session")
+        self.assertEqual(self.client.get(path).json(), {"models": []})
+        self.upstream.assert_not_called()
+        self.start()
+        self.login()
+        for status in (404, 405, 403, 503):
+            with self.subTest(status=status):
+                self.host.get_model_tiers.side_effect = UpstreamAPIError(status, "test")
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(
+                    "未提供全局模型目录" in response.text, status in (404, 405)
+                )
+        self.host.reload_model_tiers.assert_not_awaited()
 
     def test_cookie_and_response_headers(self):
         self.start()

@@ -826,6 +826,20 @@ def create_app(env=None):
             )
             raise translate_error(exc) from None
 
+    @app.get("/api/ops/model-tiers")
+    async def ops_model_tiers(request: Request):
+        session(request)
+        if demo:
+            return {"models": []}
+        try:
+            return safe_ops({"models": await upstream.get_model_tiers()})
+        except UpstreamAPIError as exc:
+            if exc.status in (404, 405):
+                raise HTTPException(
+                    exc.status, "当前 Host 未提供全局模型目录接口，其他设置仍可查看"
+                ) from None
+            raise translate_error(exc) from None
+
     @app.post("/api/ops/model-tiers/reload")
     async def ops_reload_tiers(request: Request):
         require_writable(request)
