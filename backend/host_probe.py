@@ -7,6 +7,7 @@ import os
 import platform
 import socket
 import time
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -175,18 +176,15 @@ def _read_uptime_seconds(path: Path = Path("/proc/uptime")) -> int | None:
         return None
 
 
-def _percentile(values: list[float], pct: float) -> float:
+def _percentile(values: list[Fraction], pct: int) -> Fraction:
+    """Interpolate exact rates so a tier boundary cannot drift before ceil()."""
     if not values:
-        return 0.0
+        return Fraction(0)
     ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    rank = (len(ordered) - 1) * (pct / 100.0)
-    lo = math.floor(rank)
-    hi = math.ceil(rank)
-    if lo == hi:
+    lo, remainder = divmod((len(ordered) - 1) * pct, 100)
+    if not remainder:
         return ordered[lo]
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
+    return ordered[lo] + (ordered[lo + 1] - ordered[lo]) * Fraction(remainder, 100)
 
 
 def bandwidth_monthly_cost_cny(
@@ -333,67 +331,61 @@ def summarize_billing(
     bw_tier2_cny: float = 80.0,
 ) -> dict[str, Any]:
     """Build traffic billing, bandwidth billing, and time-series payload for #fleet."""
-    points: list[dict[str, Any]] = []
-    tx_mbps_samples: list[float] = []
+    end = latest["at"]
+    start = end - window_seconds
+    step = PROBE_WINDOWS[window_key][1]
+    buckets: dict[int, dict[str, Any]] = {}
+    tx_mbps_samples: list[Fraction] = []
     rx_mbps_samples: list[float] = []
-
     window_tx_bytes = 0
     window_rx_bytes = 0
     observed_seconds = 0
 
-    prev_valid: dict[str, Any] | None = None
+    previous = None
     for row in series:
         at = row.get("at")
-        if type(at) is not int:
+        if type(at) is not int or not start <= at <= end:
             continue
-        tx_b = row.get("tx_bytes")
-        rx_b = row.get("rx_bytes")
-        tx_bps = row.get("tx_bps")
-        rx_bps = row.get("rx_bps")
+        if previous is not None and at <= previous["at"]:
+            continue
 
-        # Derive interval throughput from monotonic NIC byte counters whenever two
-        # consecutive points share the same interface, immune to single-sample spikes.
-        derived_tx_bps: float | None = None
-        derived_rx_bps: float | None = None
-        if (
-            prev_valid is not None
-            and isinstance(tx_b, int)
-            and isinstance(rx_b, int)
-            and isinstance(prev_valid.get("tx_bytes"), int)
-            and isinstance(prev_valid.get("rx_bytes"), int)
-            and prev_valid.get("iface") == row.get("iface")
-        ):
-            dt = at - prev_valid["at"]
-            d_tx = tx_b - prev_valid["tx_bytes"]
-            d_rx = rx_b - prev_valid["rx_bytes"]
-            if dt > 0 and d_tx >= 0 and d_rx >= 0:
+        # Bill only whole, consecutive intervals on the same NIC. A baseline,
+        # reset or interface switch has no interval rate, even if the sampler
+        # supplied a separate instantaneous reading.
+        tx_mbps = rx_mbps = None
+        iface = row.get("iface")
+        if previous is not None and iface and iface == previous.get("iface"):
+            tx, rx = row.get("tx_bytes"), row.get("rx_bytes")
+            old_tx, old_rx = previous.get("tx_bytes"), previous.get("rx_bytes")
+            if (
+                all(type(v) is int and v >= 0 for v in (tx, rx, old_tx, old_rx))
+                and tx >= old_tx
+                and rx >= old_rx
+            ):
+                dt = at - previous["at"]
+                d_tx, d_rx = tx - old_tx, rx - old_rx
                 window_tx_bytes += d_tx
                 window_rx_bytes += d_rx
                 observed_seconds += dt
-                derived_tx_bps = d_tx / dt
-                derived_rx_bps = d_rx / dt
-        prev_valid = row
+                tx_mbps = Fraction(d_tx * 8, dt * 1_000_000)
+                rx_mbps = d_rx * 8 / (dt * 1_000_000)
+                tx_mbps_samples.append(tx_mbps)
+                rx_mbps_samples.append(rx_mbps)
+        previous = row
 
-        eff_tx_bps = derived_tx_bps if derived_tx_bps is not None else tx_bps
-        eff_rx_bps = derived_rx_bps if derived_rx_bps is not None else rx_bps
-        tx_mbps = round(eff_tx_bps * 8.0 / 1_000_000.0, 3) if isinstance(eff_tx_bps, (int, float)) else None
-        rx_mbps = round(eff_rx_bps * 8.0 / 1_000_000.0, 3) if isinstance(eff_rx_bps, (int, float)) else None
-        if tx_mbps is not None:
-            tx_mbps_samples.append(tx_mbps)
-        if rx_mbps is not None:
-            rx_mbps_samples.append(rx_mbps)
+        # The chart keeps only the last observation of each right-closed
+        # bucket. Its resolution must not hide resets or peaks from billing.
+        bucket = (at - start + step - 1) // step
+        buckets[bucket] = {
+            "at": at,
+            "cpu_pct": row.get("cpu_pct"),
+            "mem_pct": row.get("mem_pct"),
+            "disk_pct": row.get("disk_pct"),
+            "tx_mbps": round(float(tx_mbps), 3) if tx_mbps is not None else None,
+            "rx_mbps": round(rx_mbps, 3) if rx_mbps is not None else None,
+        }
 
-        points.append(
-            {
-                "at": at,
-                "cpu_pct": row.get("cpu_pct"),
-                "mem_pct": row.get("mem_pct"),
-                "disk_pct": row.get("disk_pct"),
-                "tx_mbps": tx_mbps,
-                "rx_mbps": rx_mbps,
-            }
-        )
-
+    points = list(buckets.values())
     net = latest.get("network") or {}
     cur_tx_bps = net.get("tx_bps")
     cur_rx_bps = net.get("rx_bps")
@@ -401,7 +393,7 @@ def summarize_billing(
     cur_rx_mbps = round(cur_rx_bps * 8.0 / 1_000_000.0, 3) if isinstance(cur_rx_bps, (int, float)) else 0.0
 
     if not tx_mbps_samples and isinstance(cur_tx_bps, (int, float)):
-        tx_mbps_samples.append(cur_tx_mbps)
+        tx_mbps_samples.append(Fraction(cur_tx_bps) * 8 / 1_000_000)
     if not rx_mbps_samples and isinstance(cur_rx_bps, (int, float)):
         rx_mbps_samples.append(cur_rx_mbps)
 
@@ -414,8 +406,9 @@ def summarize_billing(
 
     avg_tx_mbps = round(avg_tx_bps * 8.0 / 1_000_000.0, 3)
     avg_rx_mbps = round(avg_rx_bps * 8.0 / 1_000_000.0, 3)
-    p95_tx_mbps = round(_percentile(tx_mbps_samples, 95.0), 3)
-    peak_tx_mbps = round(max(tx_mbps_samples) if tx_mbps_samples else cur_tx_mbps, 3)
+    # Round only for display, after selecting the whole-Mbps tiers.
+    p95_tx_mbps = _percentile(tx_mbps_samples, 95)
+    peak_tx_mbps = max(tx_mbps_samples, default=Fraction(0))
     peak_rx_mbps = round(max(rx_mbps_samples) if rx_mbps_samples else cur_rx_mbps, 3)
 
     window_tx_gib = window_tx_bytes / _GIB
@@ -482,8 +475,8 @@ def summarize_billing(
             "current_rx_mbps": cur_rx_mbps,
             "avg_tx_mbps": avg_tx_mbps,
             "avg_rx_mbps": avg_rx_mbps,
-            "p95_tx_mbps": p95_tx_mbps,
-            "peak_tx_mbps": peak_tx_mbps,
+            "p95_tx_mbps": round(float(p95_tx_mbps), 3),
+            "peak_tx_mbps": round(float(peak_tx_mbps), 3),
             "peak_rx_mbps": peak_rx_mbps,
             "recommended_mbps": peak_recommended_mbps,
             "p95_recommended_mbps": p95_recommended_mbps,

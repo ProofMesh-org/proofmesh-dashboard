@@ -82,6 +82,101 @@ class HostProbeTests(unittest.TestCase):
         self.assertIn(res["recommendation"]["mode"], ("traffic", "bandwidth"))
         self.assertEqual(len(res["series"]), 5)
 
+    def test_bandwidth_tiers_use_unrounded_rates(self):
+        for rate, expected, price in ((625_000, 5, 115), (625_001, 6, 195)):
+            with self.subTest(bytes_per_second=rate):
+                rows = [
+                    {"at": t, "iface": "eth0", "tx_bytes": t * rate, "rx_bytes": 0}
+                    for t in (0, 60)
+                ]
+                report = hp.summarize_billing(
+                    rows, {"at": 60}, window_key="1h", window_seconds=3600
+                )
+                bw = report["bandwidth_billing"]
+                self.assertEqual(bw["recommended_mbps"], expected)
+                self.assertEqual(bw["p95_recommended_mbps"], expected)
+                self.assertEqual(bw["peak_month_cost_cny"], price)
+                self.assertEqual(bw["p95_month_cost_cny"], price)
+
+    def test_p95_interpolation_distinguishes_exact_tier_from_one_extra_byte(self):
+        # 11 rates: ten at 0.95 Mbps and one at 9.05 Mbps. The 95th
+        # percentile is the midpoint, exactly 5 Mbps before the extra byte.
+        for extra, tier, price in ((0, 5, 115), (1, 6, 195)):
+            with self.subTest(extra_bytes=extra):
+                rows = [
+                    {
+                        "at": i * 30,
+                        "iface": "eth0",
+                        "tx_bytes": i * 3_562_500,
+                        "rx_bytes": 0,
+                    }
+                    for i in range(11)
+                ]
+                rows.append(
+                    {
+                        **rows[-1],
+                        "at": 330,
+                        "tx_bytes": rows[-1]["tx_bytes"] + 33_937_500 + extra,
+                    }
+                )
+                report = hp.summarize_billing(
+                    rows, {"at": 330}, window_key="1h", window_seconds=3600
+                )
+                bw = report["bandwidth_billing"]
+                self.assertEqual(bw["p95_tx_mbps"], 5.0)
+                self.assertEqual(bw["p95_recommended_mbps"], tier)
+                self.assertEqual(bw["p95_month_cost_cny"], price)
+
+    def test_only_valid_intervals_contribute_to_billed_rates(self):
+        def row(t, iface, count):
+            return {
+                "at": t,
+                "iface": iface,
+                "tx_bytes": count,
+                "rx_bytes": count,
+                "tx_bps": 12_500_000,
+            }
+
+        rows = [
+            row(-30, "eth0", 0),
+            row(0, "eth0", 100_000_000),
+            row(60, "eth0", 0),  # reset
+            row(120, "eth1", 500),  # interface change
+            row(180, "eth1", 500),  # measured zero
+            row(240, "eth1", 15_000_500),
+            row(300, "eth1", None),  # missing counter breaks both adjacent pairs
+            row(360, "eth1", 50_000_000),
+            row(3601, "eth1", 200_000_000),
+        ]
+        report = hp.summarize_billing(
+            rows, {"at": 3600}, window_key="1h", window_seconds=3600
+        )
+        self.assertEqual(report["observed_seconds"], 120)
+        self.assertEqual(report["traffic_billing"]["window_tx_bytes"], 15_000_000)
+        bw = report["bandwidth_billing"]
+        self.assertEqual(bw["peak_tx_mbps"], 2)
+        self.assertEqual(bw["p95_tx_mbps"], 1.9)
+        self.assertEqual(bw["avg_tx_mbps"], 1)
+
+    def test_chart_keeps_right_closed_buckets_for_every_probe_window(self):
+        for key, (seconds, step) in hp.PROBE_WINDOWS.items():
+            with self.subTest(window=key):
+                rows = [
+                    {"at": t, "iface": "eth0", "tx_bytes": t * 100, "rx_bytes": 0}
+                    for t in range(0, seconds + 1, step // 2)
+                ]
+                report = hp.summarize_billing(
+                    rows, {"at": seconds}, window_key=key, window_seconds=seconds
+                )
+                self.assertEqual(report["observed_seconds"], seconds)
+                self.assertEqual(
+                    report["traffic_billing"]["window_tx_bytes"], seconds * 100
+                )
+                self.assertEqual(
+                    [point["at"] for point in report["series"]],
+                    list(range(0, seconds + 1, step)),
+                )
+
     def test_storage_host_probe_roundtrip_and_expiry(self):
         with tempfile.TemporaryDirectory() as td:
             path = str(Path(td) / "ops.sqlite")

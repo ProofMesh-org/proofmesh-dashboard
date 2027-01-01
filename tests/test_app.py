@@ -7,6 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from backend.app import TTL, UpstreamError, create_app
+from backend.upstream import UpstreamAPIError
 
 ORIGIN = "https://console.invalid"
 LIVE = {
@@ -134,6 +135,47 @@ class AppTests(unittest.TestCase):
         self.assertEqual(self.overview()["interval"], 900)
         self.host.fetch.assert_awaited_once()
         self.host.maintenance.assert_not_awaited()
+
+    def test_model_catalog_requires_session_and_is_read_only(self):
+        path = "/api/ops/model-tiers"
+        self.start()
+        self.assertEqual(self.client.get(path).status_code, 401)
+        self.host.get_model_tiers.assert_not_awaited()
+        self.assertFalse(self.login().json()["writable"])
+        row = {
+            "model_id": "sample",
+            "tier": "A",
+            "aliases": [LIVE["PM_CONSOLE_PASSWORD"]],
+            "version": "9007199254740993",
+        }
+        self.host.get_model_tiers.return_value = [row]
+        response = self.client.get(path)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(), {"models": [{**row, "aliases": ["[REDACTED]"]}]}
+        )
+        self.host.get_model_tiers.assert_awaited_once_with()
+        self.writable()
+        self.assertEqual(self.client.get(path).status_code, 200)
+        self.host.reload_model_tiers.assert_not_awaited()
+
+    def test_model_catalog_demo_and_legacy_host(self):
+        path = "/api/ops/model-tiers"
+        self.start({"PM_CONSOLE_ORIGIN": ORIGIN})
+        self.client.get("/api/session")
+        self.assertEqual(self.client.get(path).json(), {"models": []})
+        self.upstream.assert_not_called()
+        self.start()
+        self.login()
+        for status in (404, 405, 403, 503):
+            with self.subTest(status=status):
+                self.host.get_model_tiers.side_effect = UpstreamAPIError(status, "test")
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(
+                    "未提供全局模型目录" in response.text, status in (404, 405)
+                )
+        self.host.reload_model_tiers.assert_not_awaited()
 
     def test_cookie_and_response_headers(self):
         self.start()
@@ -353,6 +395,49 @@ class AppTests(unittest.TestCase):
         )
         self.assertIsNone(data["snapshot"]["maintenance"])
         self.assertTrue(all(v is None for v in data["snapshot"]["metrics"].values()))
+
+    def test_host_probe_bills_raw_intervals_inside_window_before_chart_bucketing(self):
+        start = 1_800_000_000
+        # The pre-window row, an in-bucket peak and a reset are all visible
+        # to the sampler. Only the last observation in each bucket is plotted.
+        counters = {
+            -30: 0,
+            10: 300_000_000,
+            20: 320_000_000,
+            30: 100,
+            60: 3_750_100,
+            3600: 446_250_100,
+        }
+
+        def probe(at):
+            count = counters[at - start]
+            return {
+                "at": at,
+                "network": {
+                    "interface": "eth0",
+                    "tx_bytes": count,
+                    "rx_bytes": count * 2,
+                },
+            }
+
+        self.enterContext(
+            patch("backend.app.HostProbeSampler.sample", side_effect=probe)
+        )
+        self.clock.time.return_value = start - 30
+        self.start()
+        self.login()
+        for offset in (10, 20, 30, 60, 3600):
+            self.clock.time.return_value = start + offset
+            reply = self.client.get("/api/ops/host-probe?window=1h&refresh=true")
+            self.assertEqual(reply.status_code, 200, reply.text)
+        body = reply.json()
+        self.assertEqual(body["observed_seconds"], 10 + 30 + 3540)
+        self.assertEqual(body["traffic_billing"]["window_tx_bytes"], 466_250_000)
+        self.assertEqual(body["traffic_billing"]["window_rx_bytes"], 932_500_000)
+        self.assertEqual(body["bandwidth_billing"]["peak_tx_mbps"], 16)
+        self.assertEqual(body["bandwidth_billing"]["p95_tx_mbps"], 14.5)
+        self.assertEqual([p["at"] - start for p in body["series"]], [60, 3600])
+        self.assertEqual(body["samples"], len(body["series"]))
 
     def test_host_probe_endpoint_auth_demo_and_validation(self):
         # Live mode requires authentication and validates window query.

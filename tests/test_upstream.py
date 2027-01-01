@@ -236,6 +236,38 @@ class UpstreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(str(cm.exception), status)
             self.respond.assert_awaited_once()
 
+    async def test_model_tiers_read_only_projection(self):
+        row = {
+            "model_id": "example",
+            "tier": "U",
+            "aliases": ["alt"],
+            "version": "9007199254740993",
+        }
+        self.respond.return_value = httpx.Response(
+            200, json={"models": [{**row, "internal": True}], "audit": ["private"]}
+        )
+        self.assertEqual(await self.host.get_model_tiers(), [row])
+        self.respond.assert_awaited_once()
+        request = self.respond.await_args.args[0]
+        self.assertEqual(request.method, "GET")
+        self.assertEqual(str(request.url), ORIGIN + "/api/admin/model-tiers")
+        self.respond.return_value = httpx.Response(200, json={"models": []})
+        self.assertEqual(await self.host.get_model_tiers(), [])
+        for payload in (
+            {},
+            {"models": [row, None]},
+            {"models": [{**row, "aliases": "alt"}]},
+            {"models": [{**row, "version": 1}]},
+            {"models": [{**row, "tier": "invalid"}]},
+        ):
+            with (
+                self.subTest(payload=payload),
+                self.assertRaises(UpstreamAPIError) as cm,
+            ):
+                self.respond.return_value = httpx.Response(200, json=payload)
+                await self.host.get_model_tiers()
+            self.assertEqual(cm.exception.status, 502)
+
     async def test_get_tasks_uses_dedicated_limit_and_reports_too_large_distinctly(self):
         big_tasks = [{"task_id": f"T-{i}", "pad": "x" * 200} for i in range(50)]
         self.respond.return_value = httpx.Response(200, json=big_tasks)
