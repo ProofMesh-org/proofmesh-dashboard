@@ -1013,7 +1013,10 @@ def create_app(env=None):
         require_writable(request)
         client = require_points()
         payload = body.model_dump(exclude_none=True)
-        if not payload:
+        changes = payload.keys() - {"pool_adjustments", "expected_policy_epoch"}
+        if changes and not body.expected_policy_epoch:
+            raise HTTPException(422, "保存策略需要原版本，请刷新后重试")
+        if not changes and not body.pool_adjustments:
             raise HTTPException(422, "至少指定一项策略变更")
         store.audit("points.policy", actor, "requested", int(time.time()))
         try:
