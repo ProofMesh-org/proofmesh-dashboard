@@ -188,6 +188,8 @@ class Upstream:
             raise ValueError("invalid Host token")
         self._token = token
         self._reads = _READS | _LEGACY if legacy is True else _READS
+        self._shared_client: httpx.AsyncClient | None = None
+        self._shared_loop: asyncio.AbstractEventLoop | None = None
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -198,9 +200,32 @@ class Upstream:
                 "Accept-Encoding": "identity",
             },
             timeout=httpx.Timeout(15.0, connect=3.0),
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=30.0,
+            ),
             follow_redirects=False,
             trust_env=False,
         )
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if (
+            self._shared_client is None
+            or self._shared_client.is_closed
+            or self._shared_loop is not loop
+        ):
+            self._shared_client = self._client()
+            self._shared_loop = loop
+        return self._shared_client
+
+    async def aclose(self) -> None:
+        client = self._shared_client
+        self._shared_client = None
+        self._shared_loop = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     async def _call(
         self,
@@ -213,33 +238,33 @@ class Upstream:
     ) -> dict | list:
         budget = _DEADLINE if deadline is None else deadline
         try:
-            async with self._client() as client:
-                async with asyncio.timeout(budget):
-                    async with client.stream(method, path, json=payload) as response:
-                        status = response.status_code
-                        if status in (204, 205):
-                            return {}
-                        if 200 <= status < 300:
-                            # Do not report an asynchronous or partial CAS as committed.
-                            if (method == "DELETE" and status != 200) or (
-                                method == "PUT" and status not in (200, 201)
-                            ):
-                                raise UpstreamError("invalid_response")
-                            data = await _decode(
-                                response,
-                                max_bytes=max_bytes,
-                                allow_empty=method == "DELETE",
-                            )
-                            if _echoes_token(data, self._token):
-                                raise UpstreamAPIError(502, "上游响应包含异常凭据")
-                            return data
+            client = self._get_client()
+            async with asyncio.timeout(budget):
+                async with client.stream(method, path, json=payload) as response:
+                    status = response.status_code
+                    if status in (204, 205):
+                        return {}
+                    if 200 <= status < 300:
+                        # Do not report an asynchronous or partial CAS as committed.
+                        if (method == "DELETE" and status != 200) or (
+                            method == "PUT" and status not in (200, 201)
+                        ):
+                            raise UpstreamError("invalid_response")
+                        data = await _decode(
+                            response,
+                            max_bytes=max_bytes,
+                            allow_empty=method == "DELETE",
+                        )
+                        if _echoes_token(data, self._token):
+                            raise UpstreamAPIError(502, "上游响应包含异常凭据")
+                        return data
+                    err_body = None
+                    try:
+                        err_body = await _decode(response)
+                    except (ValueError, RecursionError, UpstreamError):
                         err_body = None
-                        try:
-                            err_body = await _decode(response)
-                        except (ValueError, RecursionError, UpstreamError):
-                            err_body = None
-                        code, detail = _safe_error_detail(err_body, self._token, status)
-                        raise UpstreamAPIError(status, detail, code)
+                    code, detail = _safe_error_detail(err_body, self._token, status)
+                    raise UpstreamAPIError(status, detail, code)
         except UpstreamAPIError:
             raise
         except (TimeoutError, httpx.TimeoutException):
@@ -256,6 +281,7 @@ class Upstream:
     async def fetch(self) -> dict:
         data = dict.fromkeys(_READS | _LEGACY)
         errors = {key: "retired" for key in _LEGACY if key not in self._reads}
+        client = self._get_client()
 
         async def read(key: str, path: str) -> None:
             try:
@@ -270,15 +296,14 @@ class Upstream:
             except UpstreamError as exc:
                 errors[key] = str(exc)
 
-        async with self._client() as client:
-            await asyncio.gather(*(read(k, p) for k, p in self._reads.items()))
+        await asyncio.gather(*(read(k, p) for k, p in self._reads.items()))
         return {**data, "errors": errors}
 
     async def maintenance(self, enabled: bool) -> bool:
         if not isinstance(enabled, bool):
             raise UpstreamError("invalid_request")
-        async with self._client() as client:
-            result = await _request(client, "/api/admin/maintenance", enabled=enabled)
+        client = self._get_client()
+        result = await _request(client, "/api/admin/maintenance", enabled=enabled)
         if (
             not isinstance(result, dict)
             or "error" in result
