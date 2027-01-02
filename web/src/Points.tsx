@@ -113,7 +113,10 @@ function usePoints<T>(path: string, update: number, enabled: boolean, onAuthLost
   useEffect(() => {
     if (!enabled) return
     let active = true
+    let inFlight = false
     async function load() {
+      if (inFlight) return
+      inFlight = true
       try {
         const data = await api<T>('ops/points/' + path)
         if (active) setState({ path, data })
@@ -121,11 +124,23 @@ function usePoints<T>(path: string, update: number, enabled: boolean, onAuthLost
         if (!active) return
         if (error instanceof Failure && error.status === 401) onAuthLost()
         setState({ path, error: errorMessage(error) })
+      } finally {
+        inFlight = false
       }
     }
     void load()
-    const interval = setInterval(() => void load(), 30_000)
-    return () => { active = false; clearInterval(interval) }
+    const interval = setInterval(() => {
+      if (!document.hidden) void load()
+    }, 30_000)
+    const onVisible = () => {
+      if (!document.hidden) void load()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      active = false
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [path, update, enabled, onAuthLost])
   return state?.path === path ? state : undefined
 }
@@ -147,6 +162,7 @@ function ExperimentControls({ current, busy, submit }: {
     <form className="points-control stack" onSubmit={(event) => {
       event.preventDefault()
       if (window.confirm('保存积分实验策略？')) void submit({
+        expected_policy_epoch: current.policy_epoch,
         active_mode: mode, shadow_policies: shadow, cohorts, task_slices: slices,
       })
     }}>

@@ -189,6 +189,7 @@ def create_app(env=None):
     sessions = {}
     failures = deque()
     lock = asyncio.Lock()
+    probe_lock = asyncio.Lock()
     snapshot = None
     cards = []
     last_raw = {}
@@ -231,14 +232,16 @@ def create_app(env=None):
         raw = demo_raw(at, demo_maintenance) if demo else await upstream.fetch()
         sample = normalize(raw, at)
         projected = tools(raw)
-        store.record(sample)
+        await asyncio.to_thread(store.record, sample)
         snapshot, cards, last_raw = sample, projected, raw
         if demo:
             last_probe = demo_host_probe_snapshot(at)
         elif probe_sampler is not None:
             try:
                 probed = await asyncio.to_thread(probe_sampler.sample, at)
-                store.record_host_probe(compact_probe_row(probed))
+                await asyncio.to_thread(
+                    store.record_host_probe, compact_probe_row(probed)
+                )
                 last_probe = probed
             except Exception:  # noqa: BLE001 - isolate local probe errors from Host sampling
                 logging.getLogger(__name__).warning("Host probe sample failed.")
@@ -272,6 +275,10 @@ def create_app(env=None):
                 with suppress(asyncio.CancelledError):
                     await task
         finally:
+            if upstream is not None:
+                await upstream.aclose()
+            if points is not None:
+                await points.aclose()
             store.close()
 
     store: Store
@@ -417,31 +424,36 @@ def create_app(env=None):
         session(request)
         if hours not in STEPS:
             raise HTTPException(422, "不支持的时间范围")
-        async with lock:
-            if refresh and time.time() - snapshot["at"] >= 5:
-                await collect()
-            step = STEPS[hours]
-            end = snapshot["at"]
-            start = end - hours * 3600
-            if demo:
-                history = [
-                    dict(at=t, **normalize(demo_raw(t), t)["metrics"])
-                    for t in range(start, end, step)
-                ]
-                history.append(dict(at=end, **snapshot["metrics"]))
-            else:
-                # Right-aligned buckets. The final sample is never a spurious short tail.
-                history = store.series(start - step + 1, end, step)
+        if refresh and time.time() - snapshot["at"] >= 5:
+            async with lock:
+                if time.time() - snapshot["at"] >= 5:
+                    await collect()
+        snap = snapshot
+        current_cards = cards
+        step = STEPS[hours]
+        end = snap["at"]
+        start = end - hours * 3600
+        if demo:
+            history = [
+                dict(at=t, **normalize(demo_raw(t), t)["metrics"])
+                for t in range(start, end, step)
+            ]
+            history.append(dict(at=end, **snap["metrics"]))
+        else:
+            # Right-aligned buckets. Keep SQLite reads off the asyncio event loop
+            # and outside the upstream refresh lock.
+            history = await asyncio.to_thread(store.series, start - step + 1, end, step)
 
-            return _public(
-                {
-                    "snapshot": snapshot,
-                    "history": history,
-                    "tools": cards,
-                    "audit": store.recent(),
-                    "interval": step,
-                }
-            )
+        audit_rows = await asyncio.to_thread(store.recent)
+        return _public(
+            {
+                "snapshot": snap,
+                "history": history,
+                "tools": current_cards,
+                "audit": audit_rows,
+                "interval": step,
+            }
+        )
 
     @app.post("/api/maintenance")
     async def maintenance(body: Change, request: Request):
@@ -494,40 +506,43 @@ def create_app(env=None):
         if window not in PROBE_WINDOWS:
             raise HTTPException(422, "不支持的探针时间范围")
         window_seconds, step = PROBE_WINDOWS[window]
-        async with lock:
-            at = int(time.time())
-            if demo:
-                latest = demo_host_probe_snapshot(at)
-                series = demo_host_probe_series(at - window_seconds, at, step)
-                payload = summarize_billing(
-                    series,
-                    latest,
-                    window_key=window,
-                    window_seconds=window_seconds,
-                )
-            else:
-                if probe_sampler is None:
-                    raise HTTPException(503, "宿主机探针未初始化")
-                if last_probe is None or (refresh and at - int(last_probe["at"]) >= 5):
-                    probed = await asyncio.to_thread(probe_sampler.sample, at)
-                    store.record_host_probe(compact_probe_row(probed))
-                    last_probe = probed
-                latest = last_probe
-                end = int(latest["at"])
-                start = end - window_seconds
-                # Read every in-window counter before downsampling for the chart.
-                # Keep the larger seven-day scan off the event loop.
-                series = await asyncio.to_thread(store.host_probe_series, start, end, 1)
-                payload = await asyncio.to_thread(
-                    summarize_billing,
-                    series,
-                    latest,
-                    window_key=window,
-                    window_seconds=window_seconds,
-                    traffic_price_cny=probe_sampler.traffic_price_cny,
-                    bw_tier1_cny=probe_sampler.bw_tier1_cny,
-                    bw_tier2_cny=probe_sampler.bw_tier2_cny,
-                )
+        at = int(time.time())
+        if demo:
+            latest = demo_host_probe_snapshot(at)
+            series = demo_host_probe_series(at - window_seconds, at, step)
+            payload = summarize_billing(
+                series,
+                latest,
+                window_key=window,
+                window_seconds=window_seconds,
+            )
+        else:
+            if probe_sampler is None:
+                raise HTTPException(503, "宿主机探针未初始化")
+            if last_probe is None or (refresh and at - int(last_probe["at"]) >= 5):
+                async with probe_lock:
+                    if last_probe is None or (refresh and at - int(last_probe["at"]) >= 5):
+                        probed = await asyncio.to_thread(probe_sampler.sample, at)
+                        await asyncio.to_thread(
+                            store.record_host_probe, compact_probe_row(probed)
+                        )
+                        last_probe = probed
+            latest = last_probe
+            end = int(latest["at"])
+            start = end - window_seconds
+            # Read every in-window counter before downsampling for the chart.
+            # Keep the larger seven-day scan off the event loop and outside the Host lock.
+            series = await asyncio.to_thread(store.host_probe_series, start, end, 1)
+            payload = await asyncio.to_thread(
+                summarize_billing,
+                series,
+                latest,
+                window_key=window,
+                window_seconds=window_seconds,
+                traffic_price_cny=probe_sampler.traffic_price_cny,
+                bw_tier1_cny=probe_sampler.bw_tier1_cny,
+                bw_tier2_cny=probe_sampler.bw_tier2_cny,
+            )
         return safe_ops(payload)
 
     @app.get("/api/ops/tasks")
@@ -1013,7 +1028,7 @@ def create_app(env=None):
         require_writable(request)
         client = require_points()
         payload = body.model_dump(exclude_none=True)
-        if not payload:
+        if not any(key != "expected_policy_epoch" for key in payload):
             raise HTTPException(422, "至少指定一项策略变更")
         store.audit("points.policy", actor, "requested", int(time.time()))
         try:

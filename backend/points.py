@@ -34,11 +34,13 @@ class TaskSlice(Input):
 
 class PoolAdjustment(Input):
     pool_id: PoolId
+    idempotency_key: Identifier | None = None
     delta: float | None = None
     refill_per_hour: float | None = Field(None, ge=0)
 
 
 class PolicyUpdate(Input):
+    expected_policy_epoch: Identifier | None = None
     active_mode: Policy | None = None
     shadow_policies: list[Policy] | None = Field(None, max_length=3)
     cohorts: list[Cohort] | None = Field(None, max_length=20)
