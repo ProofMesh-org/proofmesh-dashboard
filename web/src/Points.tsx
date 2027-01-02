@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
+import { CircleAlert, CircleCheck, TriangleAlert } from 'lucide-react'
 import { api, errorMessage, Failure } from './api'
 import type { Session } from './types'
 import './points.css'
@@ -49,7 +50,7 @@ type Experiments = {
 type Sample = { at: number; value: number }
 type Series = { label: string; samples: Sample[]; stepped?: boolean }
 
-const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 3 })
+const formatter = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
 const number = (value?: number | null) => value == null || !Number.isFinite(value) ? '—' : formatter.format(value)
 const instant = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false })
 const colors = ['#5556db', '#08795f', '#c54744', '#3579db', '#aa6810']
@@ -120,7 +121,12 @@ function usePoints<T>(path: string, update: number, enabled: boolean, onAuthLost
       } catch (error) {
         if (!active) return
         if (error instanceof Failure && error.status === 401) onAuthLost()
-        setState({ path, error: errorMessage(error) })
+        // Keep an unsaved policy mounted across transient refresh failures.
+        setState(prev => ({
+          path, error: errorMessage(error),
+          data: path === 'experiments' && prev?.path === path && !(error instanceof Failure && error.status < 500)
+            ? prev.data : undefined,
+        }))
       }
     }
     void load()
@@ -136,21 +142,148 @@ function PolicyPicker({ value, change, label }: { value: Policy; change: (policy
   </select>
 }
 
-function ExperimentControls({ current, busy, submit }: {
-  current: Experiments; busy: boolean; submit: (payload: object) => Promise<boolean>
+type WriteResult = { status: 'saved' | 'rejected' | 'conflict' | 'uncertain'; message: string }
+
+function PointsNotice({ tone, title, children, action }: {
+  tone: 'warning' | 'error' | 'success'; title: string; children?: ReactNode; action?: ReactNode
 }) {
-  const [mode, setMode] = useState(current.active_mode)
-  const [shadow, setShadow] = useState(current.shadow_policies)
-  const [cohorts, setCohorts] = useState(current.cohorts)
-  const [slices, setSlices] = useState(current.task_slices)
+  const Icon = tone === 'success' ? CircleCheck : tone === 'error' ? CircleAlert : TriangleAlert
+  return <div className={`points-notice ${tone}`}>
+    <Icon size={18} aria-hidden="true" />
+    <div role={tone === 'success' ? 'status' : 'alert'}>
+      <strong>{title}</strong>
+      {children && <div className="points-detail">{children}</div>}
+    </div>
+    {action && <div className="points-actions">{action}</div>}
+  </div>
+}
+
+type Adjustment = {
+  pool_id: PoolId
+  delta?: number
+  refill_per_hour?: number
+  idempotency_key: string
+}
+
+type PendingAdjustment = Adjustment & { mismatch?: boolean }
+
+function PoolControls({ pool, busy, submit }: {
+  pool: Pool; busy: boolean; submit: (payload: object) => Promise<WriteResult>
+}) {
+  const id = pool.pool_id
+  const storageKey = 'points:pending:' + id
+  const [pending, setPending] = useState<PendingAdjustment | undefined>(() => {
+    try {
+      const item = JSON.parse(sessionStorage.getItem(storageKey) ?? 'null')
+      return item?.pool_id === id && item.idempotency_key ? item : undefined
+    } catch { return undefined }
+  })
+  const [result, setResult] = useState<WriteResult>()
+  const [storageError, setStorageError] = useState(false)
+  const mismatch = pending?.mismatch
+
+  function remember(change?: PendingAdjustment) {
+    try {
+      if (change) sessionStorage.setItem(storageKey, JSON.stringify(change))
+      else sessionStorage.removeItem(storageKey)
+      if (!change) setPending(undefined)
+      setStorageError(false)
+      return true
+    } catch {
+      setStorageError(true)
+      return false
+    }
+  }
+
+  return <form className="points-control stack" onSubmit={async event => {
+    event.preventDefault()
+    const form = event.currentTarget
+    const values = new FormData(form)
+    const delta = values.get('delta')
+    const rate = values.get('rate')
+    if (busy || mismatch || (!pending && !delta && !rate)) return
+    if (!window.confirm(pending ? '用原操作编号重试这笔调整？' : `调整${poolNames[id]}？`)) return
+    // Persist before sending. A lost response or page reload must not create a new credit.
+    const change = pending ?? {
+      pool_id: id,
+      ...(delta ? { delta: Number(delta) } : {}),
+      ...(rate ? { refill_per_hour: Number(rate) } : {}),
+      idempotency_key: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''),
+    }
+    if (!remember(change)) return
+    setResult(undefined)
+    const response = await submit({ pool_adjustments: [change] })
+    setResult(response)
+    if (response.status === 'saved') {
+      if (remember()) form.reset()
+    } else if (response.status === 'conflict') {
+      const blocked = { ...change, mismatch: true }
+      remember(blocked)
+      setPending(blocked)
+    } else if (!pending && response.status === 'rejected') {
+      // A failed retry cannot prove that the original request was rejected.
+      remember()
+    } else {
+      setPending(change)
+    }
+  }}>
+    <div className="points-inline points-inputs" key={pending?.idempotency_key ?? 'new'}
+      onChange={() => setResult(undefined)}>
+      <label>人工补水（分） <input name="delta" type="number" min="0" step="any"
+        defaultValue={pending?.delta} disabled={busy || !!pending} /></label>
+      <label>每小时滴灌（分） <input name="rate" type="number" min="0" step="any"
+        defaultValue={pending?.refill_per_hour} disabled={busy || !!pending} placeholder={String(pool.refill_per_hour)} /></label>
+      {!pending && <button className="btn" disabled={busy}>应用池设置</button>}
+    </div>
+    {storageError ? <PointsNotice tone="error" title="无法保存重试记录">
+      请检查浏览器的会话存储设置，并核对流水。
+    </PointsNotice> : pending ? <PointsNotice
+      tone={mismatch ? 'error' : 'warning'}
+      title={mismatch ? '原单号对应的调整不同' : result?.status === 'rejected' ? '重试未通过校验，原操作仍待确认' : '调整结果待确认'}
+      action={<>
+        {!mismatch && <button className="btn primary" disabled={busy}>重试同一笔</button>}
+        <button className="btn" type="button" disabled={busy} onClick={() => {
+          if (window.confirm('已核对流水？结束重试不会撤销已入账的调整。')) {
+            if (remember()) setResult(undefined)
+          }
+        }}>结束重试</button>
+      </>}>
+      请核对{poolNames[id]}流水。{mismatch ? '确认原记录后结束重试。' : '按原单重试不会重复入账。'}
+    </PointsNotice> : result && <PointsNotice tone={result.status === 'saved' ? 'success' : 'error'}
+      title={result.message} />}
+  </form>
+}
+
+function ExperimentControls({ current, busy, submit, refresh }: {
+  current: Experiments; busy: boolean; refresh: () => void; submit: (payload: object) => Promise<WriteResult>
+}) {
+  type Settings = Pick<Experiments, 'active_mode' | 'shadow_policies' | 'cohorts' | 'task_slices'>
+  const [draft, setDraft] = useState<{ base: Experiments; edits: Partial<Settings> }>()
+  const [result, setResult] = useState<WriteResult>()
+  const conflict = result?.status === 'conflict'
+  const base = draft?.base ?? current
+  const epoch = base.policy_epoch
+  const stale = epoch !== current.policy_epoch
+  const { active_mode: mode, shadow_policies: shadow, cohorts, task_slices: slices } = { ...base, ...draft?.edits }
+  const change = (patch: Partial<Settings>) => {
+    if (!conflict) setResult(undefined)
+    setDraft({ base, edits: { ...draft?.edits, ...patch } })
+  }
+  const setMode = (active_mode: Policy) => change({ active_mode })
+  const setShadow = (shadow_policies: Policy[]) => change({ shadow_policies })
+  const setCohorts = (cohorts: Cohort[]) => change({ cohorts })
+  const setSlices = (task_slices: Slice[]) => change({ task_slices })
   return (
-    <form className="points-control stack" onSubmit={(event) => {
+    <form className="points-control stack" onSubmit={async event => {
       event.preventDefault()
-      if (window.confirm('保存积分实验策略？')) void submit({
-        active_mode: mode, shadow_policies: shadow, cohorts, task_slices: slices,
-      })
+      if (busy || stale || conflict || !epoch || !draft || !window.confirm('保存积分实验策略？')) return
+      const payload = { expected_policy_epoch: epoch, ...draft.edits }
+      setResult(undefined)
+      const response = await submit(payload)
+      setResult(response)
+      if (response.status === 'saved') setDraft(undefined)
     }}>
-      <fieldset className="stack" disabled={busy}>
+      <fieldset className="stack" disabled={busy} key={epoch}>
         <legend>实验策略</legend>
         <label>生效策略 <PolicyPicker label="生效策略" value={mode} change={setMode} /></label>
         <div className="points-inline">
@@ -188,7 +321,22 @@ function ExperimentControls({ current, busy, submit }: {
           </div>)}
           <button type="button" className="btn" onClick={() => setSlices([...slices, { policy: 'boost_dynamic_v1', task_id: '' }])}>新增切片</button>
         </div>
-        <button className="btn primary">保存实验策略</button>
+        {!epoch ? <PointsNotice tone="error" title="未取得策略版本，暂时无法保存。" />
+          : stale || conflict ? <PointsNotice tone="warning" title="策略已更新，草稿已保留"
+            action={stale ? <button type="button" className="btn" onClick={() => {
+              if (window.confirm('放弃当前草稿并载入最新策略？')) {
+                setDraft(undefined)
+                setResult(undefined)
+              }
+            }}>放弃草稿并载入最新策略</button> :
+              <button type="button" className="btn" onClick={refresh}>重新获取策略</button>}>
+            {stale && current.active_mode !== mode ? <div className="points-compare">
+              <span>当前生效 <b>{current.active_mode}</b></span>
+              <span>你的草稿 <b>{mode}</b></span>
+            </div> : stale ? '请核对最新设置，再决定是否放弃草稿。' : '请获取最新策略后再核对。'}
+          </PointsNotice> : result && <PointsNotice tone={result.status === 'saved' ? 'success' : 'error'}
+            title={result.message} />}
+        <button className="btn primary" disabled={!draft || !epoch || stale || conflict}>保存实验策略</button>
       </fieldset>
     </form>
   )
@@ -199,7 +347,7 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
   const [hours, setHours] = useState(24)
   const [poolId, setPoolId] = useState<PoolId>('solve_pool')
   const [sending, setSending] = useState(false)
-  const [feedback, setFeedback] = useState<{ error: boolean; text: string }>()
+  const [modeResult, setModeResult] = useState<WriteResult>()
   const live = session.mode === 'live'
   const modeRequest = usePoints<ScoreMode>('scoring-mode', revision, live, onAuthLost)
   const poolsRequest = usePoints<Pools>('pools', revision, live, onAuthLost)
@@ -220,17 +368,20 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
     samples.push({ at: Math.min(to, Date.parse(pool.last_refilled_at)), value: pool.available_balance })
   }
 
-  async function write(path: string, body: object) {
-    setFeedback(undefined)
+  async function write(path: string, body: object): Promise<WriteResult> {
     setSending(true)
     try {
       await api('ops/points/' + path, body, session.csrf)
-      setFeedback({ error: false, text: '修改已保存' })
-      return true
+      return { status: 'saved', message: '修改已保存' }
     } catch (error) {
-      if (error instanceof Failure && error.status === 401) onAuthLost()
-      setFeedback({ error: true, text: errorMessage(error) })
-      return false
+      const status = error instanceof Failure ? error.status : 0
+      if (status === 401) onAuthLost()
+      if (status === 409 && path === 'policy') return { status: 'conflict', message: '' }
+      const invalid = status === 422 && 'pool_adjustments' in body
+      return {
+        status: [400, 401, 403, 422].includes(status) ? 'rejected' : 'uncertain',
+        message: invalid ? '未通过校验，请检查金额和滴灌速率，最多 4 位小数。' : errorMessage(error),
+      }
     } finally {
       setSending(false)
       setRevision((value) => value + 1)
@@ -240,7 +391,6 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
   if (!live) return <div className="panel empty">演示模式未连接 Host 或积分服务。登录实时控制台后可查看三池和实验。</div>
   return (
     <div className="stack points-page">
-      {feedback && <div className={feedback.error ? 'banner' : 'banner success'} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
       <section className="panel">
         <div className="panel-head"><h2>Host 计分模式</h2><button className="btn" onClick={() => setRevision((value) => value + 1)}>刷新</button></div>
         <div className="points-body">
@@ -249,10 +399,14 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
           {mode?.scoring_mode && session.writable && <button className="btn primary"
             disabled={sending || (next === 'microservice' && !mode.points_service_configured)}
             onClick={() => {
-              if (window.confirm(`切换 Host 计分模式为 ${next}？`)) void write('scoring-mode', {
+              if (!window.confirm(`切换 Host 计分模式为 ${next}？`)) return
+              setModeResult(undefined)
+              void write('scoring-mode', {
                 scoring_mode: next, expected: mode.scoring_mode_version,
-              })
+              }).then(setModeResult)
             }}>切换至 {next}</button>}
+          {modeResult && <PointsNotice tone={modeResult.status === 'saved' ? 'success' : 'error'}
+            title={modeResult.message} />}
         </div>
       </section>
       {poolsRequest?.error && <div className="banner" role="alert">{poolsRequest.error}</div>}
@@ -280,7 +434,7 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
       <section className="panel">
         <div className="panel-head points-inline">
           <h2>积分池水位与流水</h2>
-          <select aria-label="选取积分池" value={poolId} onChange={(event) => setPoolId(event.target.value as PoolId)}>
+          <select disabled={sending} aria-label="选取积分池" value={poolId} onChange={(event) => setPoolId(event.target.value as PoolId)}>
             {Object.entries(poolNames).map(([id, label]) => <option value={id} key={id}>{label}</option>)}
           </select>
           <select aria-label="查询时间范围" value={hours} onChange={(event) => setHours(Number(event.target.value))}>
@@ -304,30 +458,15 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
                 </tr>)}</tbody>
               </table></div>}
             </> : <p>正在读取流水…</p>}
-          {pool && session.writable && <form key={poolId} className="points-control points-inline" onSubmit={(event) => {
-            event.preventDefault()
-            const form = event.currentTarget
-            const values = new FormData(form)
-            const delta = values.get('delta')
-            const rate = values.get('rate')
-            if ((delta !== '' || rate !== '') && window.confirm(`调整${poolNames[poolId]}？`)) {
-              void write('policy', { pool_adjustments: [{
-                pool_id: poolId,
-                ...(delta !== '' ? { delta: Number(delta) } : {}),
-                ...(rate !== '' ? { refill_per_hour: Number(rate) } : {}),
-              }] }).then((saved) => { if (saved) form.reset() })
-            }
-          }}>
-            <label>人工补水（分） <input name="delta" type="number" min="0" step="any" disabled={sending} /></label>
-            <label>每小时滴灌（分） <input name="rate" type="number" min="0" step="any" disabled={sending} placeholder={String(pool.refill_per_hour)} /></label>
-            <button className="btn" disabled={sending}>应用池设置</button>
-          </form>}
+          {pool && session.writable && <PoolControls key={poolId} pool={pool} busy={sending}
+            submit={payload => write('policy', payload)} />}
         </div>
       </section>
       <section className="panel">
         <div className="panel-head"><h2>激励实验对比</h2></div>
         <div className="points-body">
-          {experimentsRequest?.error ? <p role="alert">{experimentsRequest.error}</p> : experiments ? <>
+          {experimentsRequest?.error && <p role="alert">{experimentsRequest.error}</p>}
+          {experiments ? <>
             <p>当前策略 <strong>{experiments.active_mode}</strong> · 影子策略 {experiments.shadow_policies.join('、') || '无'}</p>
             <LineChart title="各策略累计发放积分" series={(experiments.series ?? []).map((line) => ({
               label: line.policy === 'actual' ? '实际发放' : line.policy,
@@ -339,8 +478,8 @@ export function PointsPage({ session, onAuthLost }: { session: Session; onAuthLo
                 <th scope="row">{policy}</th>{Object.keys(metrics).map((key) => <td key={key}>{number(values[key])}</td>)}
               </tr>)}</tbody>
             </table></div>}
-            {session.writable ? <ExperimentControls key={experiments.policy_epoch} current={experiments} busy={sending}
-              submit={(payload) => write('policy', payload)} /> :
+            {session.writable ? <ExperimentControls current={experiments} busy={sending} refresh={() => setRevision(value => value + 1)}
+              submit={payload => write('policy', payload)} /> :
               <p>白名单分组 {experiments.cohorts.length} · 课题切片 {experiments.task_slices.length}</p>}
           </> : <p>正在读取实验…</p>}
         </div>

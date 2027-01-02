@@ -47,6 +47,10 @@ class PointsTests(unittest.TestCase):
                 request.headers["authorization"], "Bearer fixture-points-token"
             )
             if request.url.path == "/admin/v1/policy":
+                if body.get("expected_policy_epoch") == "old":
+                    return httpx.Response(
+                        409, json={"detail": {"error": "stale_policy_epoch"}}
+                    )
                 return httpx.Response(200, json={"saved": True})
             if request.url.path.endswith("/ledger"):
                 return httpx.Response(200, json={"entries": []})
@@ -59,6 +63,9 @@ class PointsTests(unittest.TestCase):
             )
         )
         self.client = self.enterContext(TestClient(create_app(env), base_url=ORIGIN))
+
+    def writes(self):
+        return [body for _, method, _, body in self.calls if method == "POST"]
 
     def login(self):
         response = self.client.post(
@@ -134,6 +141,7 @@ class PointsTests(unittest.TestCase):
         )
         self.assertEqual(len(self.calls), before)
         payload = {
+            "expected_policy_epoch": "v1",
             "cohorts": [
                 {"policy": "boost_dynamic_v1", "members": ["one", "two", "three"]}
             ],
@@ -141,6 +149,53 @@ class PointsTests(unittest.TestCase):
         }
         self.assertEqual(self.post("policy", payload, csrf).json(), {"saved": True})
         self.assertIn(("127.0.0.1", "POST", b"/admin/v1/policy", payload), self.calls)
+
+    def test_policy_requires_original_version_and_forwards_conflict(self):
+        self.start()
+        csrf = self.login()
+        for body in (
+            {"active_mode": "legacy_v1"},
+            {"expected_policy_epoch": "v1"},
+            {"pool_adjustments": [{"pool_id": "solve_pool", "delta": 10}]},
+            {"pool_adjustments": [{"pool_id": "solve_pool", "idempotency_key": " "}]},
+        ):
+            self.assertEqual(self.post("policy", body, csrf).status_code, 422)
+        self.assertEqual(self.writes(), [])
+        stale = {"expected_policy_epoch": "old", "active_mode": "hybrid_blend"}
+        self.assertEqual(self.post("policy", stale, csrf).status_code, 409)
+        self.assertEqual(self.writes(), [stale])
+
+    def test_pool_retry_preserves_key_and_amount(self):
+        self.start()
+        csrf = self.login()
+        body = {
+            "pool_adjustments": [
+                {"pool_id": "solve_pool", "delta": 50, "idempotency_key": "adjust-1"}
+            ]
+        }
+        for _ in range(2):
+            self.assertEqual(self.post("policy", body, csrf).status_code, 200)
+        self.assertEqual(self.writes(), [body, body])
+
+    def test_both_points_writes_require_authorization_before_forwarding(self):
+        for writable in (False, True):
+            with self.subTest(writable=writable):
+                self.start(writable=writable)
+                calls = [
+                    (
+                        "policy",
+                        {"expected_policy_epoch": "v1", "active_mode": "legacy_v1"},
+                    ),
+                    ("scoring-mode", {"scoring_mode": "microservice", "expected": 7}),
+                ]
+                for path, body in calls:
+                    self.assertEqual(self.post(path, body, "").status_code, 401)
+                csrf = self.login()
+                for path, body in calls:
+                    self.assertEqual(
+                        self.post(path, body, "" if writable else csrf).status_code, 403
+                    )
+                self.assertEqual(self.writes(), [])
 
     def test_readonly_and_missing_points_config_allow_host_status(self):
         self.start(writable=False, configured=False)
